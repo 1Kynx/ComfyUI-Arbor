@@ -71,7 +71,7 @@ def _slide(kind: str, v, label: str, group: str | None) -> dict:
         waveform, rate = v
         ref = media.audio_ref(waveform, rate, "compare")
         info = {"dur": waveform.shape[-1] / rate, "peaks": media.peaks(waveform)}
-    return {**ref, "kind": kind, "label": label, "group": group, **info}
+    return {**info, **ref, "kind": kind, "label": label, "group": group}
 
 
 class ImageSlider(IO.ComfyNode):

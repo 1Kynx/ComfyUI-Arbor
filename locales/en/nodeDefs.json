@@ -1660,12 +1660,12 @@
         "tooltip": "One source clip per crop at the sampling size, in report order. Cached in CPU memory on the first run."
       },
       "2": {
-        "name": "report",
-        "tooltip": "One line per region with its number, frames, position, size and repair status, followed by the crops in playback order."
-      },
-      "3": {
         "name": "refined_clips",
         "tooltip": "The matching crops straight from the H3 VAE decoder, before alignment, color correction or feathering. Connect after a run to read the cached frames."
+      },
+      "3": {
+        "name": "report",
+        "tooltip": "One line per region with its number, frames, position, size and repair status, followed by the crops in playback order."
       }
     }
   }

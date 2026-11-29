@@ -1,5 +1,7 @@
 """Prepare Region Redraw inputs for the submitted ComfyUI execution graph."""
 
+import sys
+
 from comfy_execution.graph_utils import is_link
 
 PUBLIC_REDRAW = "Arbor_H3RegionRedraw"
@@ -78,25 +80,87 @@ def _reserve_id(base, occupied):
     return candidate
 
 
-def _saved_routes(prompt):
-    """Find the actual helper IDs in expanded API metadata, including graphs with ID collisions."""
-    routes = {}
-    for video_id, video in prompt.items():
-        if not isinstance(video, dict) or video.get("class_type") != REDRAW_VIDEO:
+def _saved_helpers(prompt):
+    """Identify real clip producers, including expanded API graphs containing only the clip branch."""
+    clip_sources, videos = {}, []
+    for node_id, node in prompt.items():
+        if not isinstance(node, dict) or not isinstance(node.get("inputs"), dict):
             continue
-        inputs = video.get("inputs")
-        if not isinstance(inputs, dict):
+        inputs = node["inputs"]
+        if node.get("class_type") == REDRAW_CLIPS:
+            bundle = inputs.get("bundle")
+            if is_link(bundle) and bundle[1] == 1:
+                run = prompt.get(bundle[0])
+                if isinstance(run, dict) and run.get("class_type") == REDRAW_RUN and isinstance(run.get("inputs"), dict):
+                    clip_sources[node_id] = bundle[0]
+        elif node.get("class_type") == REDRAW_VIDEO:
+            images, ready = inputs.get("images"), inputs.get("ready")
+            if is_link(images) and images[1] == 0 and is_link(ready) and ready[1] == 0:
+                videos.append((images[0], node_id, ready[0]))
+    routes = {run: (video, clips) for run, video, clips in videos if clip_sources.get(clips) == run}
+    return routes, clip_sources
+
+
+def _workflow_report_slots(payload):
+    """A saved workflow identifies the public layout even when the API consumer accepts any type."""
+    workflow = payload
+    for key in ("extra_data", "extra_pnginfo", "workflow"):
+        if not isinstance(workflow, dict):
+            return {}
+        workflow = workflow.get(key)
+    if not isinstance(workflow, dict) or not isinstance(workflow.get("nodes"), list):
+        return {}
+    slots = {}
+    for node in workflow["nodes"]:
+        if not isinstance(node, dict) or node.get("type") != PUBLIC_REDRAW or "id" not in node:
             continue
-        images, ready = inputs.get("images"), inputs.get("ready")
-        if not (is_link(images) and images[1] == 0 and is_link(ready) and ready[1] == 0):
+        outputs = node.get("outputs")
+        if isinstance(outputs, list):
+            for i, port in enumerate(outputs[2:4], 2):
+                if isinstance(port, dict) and (port.get("name") == "report" or port.get("type") == "STRING"):
+                    slots[str(node["id"])] = i
+                    break
+    return slots
+
+
+def _api_input_specs(node):
+    """Look up only consumers of the two reordered ports in API prompts without a saved workflow."""
+    registry = getattr(sys.modules.get("nodes"), "NODE_CLASS_MAPPINGS", {})
+    cls = registry.get(node.get("class_type"))
+    if cls is None:
+        return {}
+    try:
+        specs = cls.INPUT_TYPES()
+        if hasattr(cls, "GET_SCHEMA") and any("." in name for name in node["inputs"]):
+            from comfy_api.latest import _io
+            specs = _io.get_finalized_class_inputs(specs, node["inputs"])[0]
+        return {**specs.get("required", {}), **specs.get("optional", {})}
+    except Exception:
+        # A third-party schema may be unavailable; let the normal executor validate its inputs.
+        return {}
+
+
+def _report_slots(payload, prompt, routes):
+    slots = _workflow_report_slots(payload)
+    # Raw API files omit the source socket names. One typed consumer can identify the layout
+    # for every wire from that redraw, including PreviewAny and other wildcard inputs.
+    for node in prompt.values():
+        if not isinstance(node, dict) or not isinstance(node.get("inputs"), dict):
             continue
-        run_id, clips_id = images[0], ready[0]
-        run, clips = prompt.get(run_id), prompt.get(clips_id)
-        if (isinstance(run, dict) and run.get("class_type") == REDRAW_RUN and isinstance(clips, dict)
-                and clips.get("class_type") == REDRAW_CLIPS and isinstance(clips.get("inputs"), dict)
-                and clips["inputs"].get("bundle") == [run_id, 1]):
-            routes[run_id] = (video_id, clips_id)
-    return routes
+        specs = None
+        for name, value in node["inputs"].items():
+            if not is_link(value):
+                continue
+            source, slot = value
+            if source not in routes or source in slots or type(slot) is not int or slot not in (2, 3):
+                continue
+            if specs is None:
+                specs = _api_input_specs(node)
+            spec = specs.get(name)
+            allowed = str(spec[0]).split(",") if spec and isinstance(spec[0], str) else ()
+            if "*" not in allowed and ("IMAGE" in allowed) != ("STRING" in allowed):
+                slots[source] = slot if "STRING" in allowed else (3 if slot == 2 else 2)
+    return slots
 
 
 def with_region_outputs(payload):
@@ -107,17 +171,20 @@ def with_region_outputs(payload):
         return payload
 
     occupied = set(prompt)
-    saved = _saved_routes(prompt)
+    saved, clip_sources = _saved_helpers(prompt)
     new = {}
     for node_id, node in prompt.items():
         if isinstance(node, dict) and node.get("class_type") == PUBLIC_REDRAW and isinstance(node.get("inputs"), dict):
             clips = _reserve_id(f"{node_id}:arbor_clips", occupied)
             video = _reserve_id(f"{node_id}:arbor_video", occupied)
             new[node_id] = (video, clips)
+            clip_sources[clips] = node_id
     routes = {**saved, **new}
-    if not routes:
+    if not clip_sources:
         return payload
 
+    report_slots = _report_slots(payload, prompt, routes)
+    paired_clips = {clips for clips, source in clip_sources.items() if prompt[source]["inputs"].get("compare") is None}
     updated = None
     for node_id, node in prompt.items():
         if not isinstance(node, dict) or not isinstance(node.get("inputs"), dict):
@@ -133,7 +200,18 @@ def with_region_outputs(payload):
                                         or (node.get("class_type") == REDRAW_VIDEO and name == "images" and slot == 0)):
                     continue
                 video, clips = routes[source]
+                if slot in (2, 3):
+                    # Private Clips keeps slot 2 = report, 3 = refined for already-expanded graphs.
+                    report = report_slots.get(source, 3 if prompt[source]["inputs"].get("compare") is None else 2)
+                    slot = 2 if slot == report else 3
                 changed[name] = [video if slot == 0 else clips, slot]
+        if node.get("class_type") == "ImageStitch" and inputs.get("match_image_size") is True:
+            a = changed.get("image1", inputs.get("image1"))
+            b = changed.get("image2", inputs.get("image2"))
+            if (is_link(a) and is_link(b) and a[0] == b[0] and a[0] in paired_clips
+                    and {a[1], b[1]} == {1, 3}):
+                # Corresponding crops have identical H/W. Resizing again can truncate a side by one pixel.
+                changed["match_image_size"] = False
         if changed or node_id in new:
             if updated is None:
                 updated = prompt.copy()

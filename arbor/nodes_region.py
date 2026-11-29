@@ -1998,9 +1998,9 @@ class H3RegionRedraw(IO.ComfyNode):
             [IO.Image.Output(display_name="images"),
              IO.Image.Output(display_name="original_clips", is_output_list=True,
                              tooltip="Source crop for each repaired region, at the sampling size, in report order."),
-             IO.String.Output(display_name="report"),
              IO.Image.Output(display_name="refined_clips", is_output_list=True,
-                             tooltip="Matching crops as decoded by H3, before alignment, color correction and feathering.")],
+                             tooltip="Matching crops as decoded by H3, before alignment, color correction and feathering."),
+             IO.String.Output(display_name="report")],
             ["face", "small face", "face fix", "face detailer", "adetailer", "h3", "refine", "mask", "inpaint", "replace",
              "region", "detail"],
             input_list=False, accept_all_inputs=True)
@@ -2046,7 +2046,7 @@ class H3RegionRedraw(IO.ComfyNode):
         if sigmas is not None and len(sigmas) < 2:
             text += "\ndenoise 0 leaves everything as it was"
         if not chosen or sigmas is None or len(sigmas) < 2:
-            return IO.NodeOutput(images, no_originals, text, no_clips)
+            return IO.NodeOutput(images, no_originals, no_clips, text)
 
         planned = time.perf_counter()
         crops = plan_crops(group_runs(chosen, group_size, refine_size, context, smallest(height, width)), height,
@@ -2113,7 +2113,7 @@ class H3RegionRedraw(IO.ComfyNode):
         source_clips = [source_clips[c.number] for c in chronological] if source_clips else no_originals
         generated_clips = [refined[c.number] for c in chronological] if refined else no_clips
         reports = [paste_report(c, clip_number=i) for i, c in enumerate(chronological, 1)]
-        return IO.NodeOutput(out, source_clips, "\n".join([text, "", *reports]), generated_clips)
+        return IO.NodeOutput(out, source_clips, generated_clips, "\n".join([text, "", *reports]))
 
 
 NODES = [H3RegionRedraw]
@@ -2135,7 +2135,8 @@ class H3RegionRun(IO.ComfyNode):
 
     @classmethod
     def execute(cls, **inputs):
-        images, originals, report, refined = H3RegionRedraw.execute(**inputs).result
+        images, originals, refined, report = H3RegionRedraw.execute(**inputs).result
+        # Expanded API workflows link directly to the private clip node's original socket order.
         return IO.NodeOutput(images, (originals, report, refined))
 
 

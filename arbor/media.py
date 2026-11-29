@@ -110,8 +110,8 @@ def video_ref(v, prefix: str = "video") -> dict:
     path, ref = temp_file(prefix, "mp4")
     if isinstance(v, InputImpl.VideoFromComponents):  # frames in memory, e.g. Create Video's output
         try:
-            write_view_mp4(v, path)
-            return ref
+            width, height = write_view_mp4(v, path)
+            return {**ref, "w": width, "h": height}
         except Exception:
             pass  # fall back to ComfyUI's own writer
     # near-lossless (ComfyUI's default is CRF 18): the viewer is for comparing, so a clip made in the
@@ -123,7 +123,7 @@ def video_ref(v, prefix: str = "video") -> dict:
     return ref
 
 
-def write_view_mp4(v, path: str):
+def write_view_mp4(v, path: str) -> tuple[int, int]:
     """An MP4 made for the viewer: near-lossless, a keyframe every VIEW_GOP frames and no B-frames.
 
     With ComfyUI's writer a clip has one keyframe and B-frames, so every seek decodes from the first frame and
@@ -137,8 +137,9 @@ def write_view_mp4(v, path: str):
     comp = v.get_components()
     images = comp.images
     n, h, w = images.shape[0], images.shape[1], images.shape[2]
-    if n == 0 or w % 2 or h % 2:
-        raise ValueError("not a yuv420p size")
+    if min(n, w, h) == 0:
+        raise ValueError("cannot preview an empty video")
+    pad_w, pad_h = w % 2, h % 2
     rate = Fraction(round(float(comp.frame_rate) * 1000), 1000)
     try:
         color = v.get_color_space()
@@ -146,7 +147,7 @@ def write_view_mp4(v, path: str):
         color = "sRGB"
     with av.open(path, mode="w", format="mp4", options={"movflags": "use_metadata_tags+faststart"}) as out:
         vs = out.add_stream("libx264", rate=rate)
-        vs.width, vs.height, vs.pix_fmt = w, h, "yuv420p"
+        vs.width, vs.height, vs.pix_fmt = w + pad_w, h + pad_h, "yuv420p"
         vs.options = {"crf": str(VIEW_CRF), "g": str(VIEW_GOP), "keyint_min": str(VIEW_GOP), "bf": "0", "preset": "fast"}
         if color in getattr(vt, "VIDEO_COLOR_TRANSFERS", {}):
             vt.set_video_color_properties(vs.codec_context, color)
@@ -158,7 +159,11 @@ def write_view_mp4(v, path: str):
             layout = {1: "mono", 2: "stereo", 6: "5.1"}.get(wave.shape[0], "stereo")
             astream = out.add_stream("aac", rate=sr, layout=layout)
         for img in images:
-            frame = av.VideoFrame.from_ndarray((img * 255).clamp(0, 255).byte().cpu().numpy(), format="rgb24")
+            rgb = (img[..., :3] * 255).clamp(0, 255).byte().cpu().numpy()
+            if pad_w or pad_h:
+                # yuv420p needs pairs of pixels. Extend the last row/column without resampling the crop.
+                rgb = np.pad(rgb, ((0, pad_h), (0, pad_w), (0, 0)), mode="edge")
+            frame = av.VideoFrame.from_ndarray(rgb, format="rgb24")
             frame = frame.reformat(format="yuv420p", dst_colorspace=getattr(vt, "BT709_NCL", None))
             if color in getattr(vt, "VIDEO_COLOR_TRANSFERS", {}):
                 vt.set_video_color_properties(frame, color)
@@ -169,6 +174,7 @@ def write_view_mp4(v, path: str):
             af.sample_rate, af.pts = sr, 0
             out.mux(astream.encode(af))
             out.mux(astream.encode(None))
+    return w + pad_w, h + pad_h
 
 
 # ------------------------------------------------------------------ audio

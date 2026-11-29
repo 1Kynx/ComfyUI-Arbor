@@ -3,6 +3,31 @@ import { app } from "../../scripts/app.js";
 const removedWidgets = new Set(["compare", "motion_inbetweens"]);
 const cropWidgets = ["refine_size", "context", "max_size", "group_size", "paste", "grow", "feather"];
 
+function moveReportLast(graph) {
+  const moved = new Set();
+  for (const node of graph.nodes ?? []) {
+    if (node.type !== "Arbor_H3RegionRedraw" || node.outputs?.[2]?.name !== "report") continue;
+    const report = node.outputs[2];
+    const refined = node.outputs[3] ?? { name: "refined_clips", type: "IMAGE", links: [] };
+    node.outputs[2] = { ...refined, slot_index: 2 };
+    node.outputs[3] = { ...report, slot_index: 3 };
+    moved.add(String(node.id));
+  }
+  if (moved.size) {
+    // Legacy workflows store link tuples. New workflows and floating links use named fields.
+    for (const links of [graph.links, graph.floatingLinks]) {
+      for (const link of links ?? []) {
+        const tuple = Array.isArray(link);
+        const slot = tuple ? 2 : "origin_slot";
+        if (moved.has(String(tuple ? link[1] : link.origin_id)) && (link[slot] === 2 || link[slot] === 3)) {
+          link[slot] = link[slot] === 2 ? 3 : 2;
+        }
+      }
+    }
+  }
+  for (const subgraph of graph.definitions?.subgraphs ?? []) moveReportLast(subgraph);
+}
+
 function restoreWidgets(data, widgets) {
   const values = data.widgets_values;
   const named = { ...data.widgets_values_named };
@@ -24,6 +49,9 @@ function restoreWidgets(data, widgets) {
 
 app.registerExtension({
   name: "Arbor.RegionRedraw",
+  beforeConfigureGraph(graphData) {
+    moveReportLast(graphData);
+  },
   beforeRegisterNodeDef(nodeType, nodeData) {
     if (nodeData.name !== "Arbor_H3RegionRedraw") return;
     // ComfyUI places the listed ports first, then the remaining controls in declaration order.
@@ -43,8 +71,6 @@ app.registerExtension({
           return false;
         });
       }
-      // ComfyUI restores outputs by index. The old comparison wire stays on slot 1 as
-      // original_clips, report stays on 2, and the new schema supplies refined_clips on 3.
       restoreWidgets(data, this.widgets);
       return configure.call(this, data, ...args);
     };

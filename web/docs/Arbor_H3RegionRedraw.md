@@ -50,11 +50,11 @@ Repair masked details in a finished video, including faces, hands and objects. Y
 - **images** · *IMAGE*  
   The video with the regions redrawn and pasted back at the source resolution.
 - **original_clips** · *IMAGE ×N*  
-  One source clip per crop at the sampling size, in report order. Cached on the first run.
-- **report** · *STRING*  
-  One line per region with its number, frames, position, size and repair status, followed by the crops in playback order.
+  One source clip per crop at the sampling size, in report order. Cached in CPU memory on the first run.
 - **refined_clips** · *IMAGE ×N*  
   The matching crops straight from the H3 VAE decoder, before alignment, color correction or feathering. Connect after a run to read the cached frames.
+- **report** · *STRING*  
+  One line per region with its number, frames, position, size and repair status, followed by the crops in playback order.
 
 ## What it is for
 A face a few dozen pixels wide is more than the model can draw at 2K. More tiles, more steps or a sharper guide don't change that: it still has the same pixels. This node gives each masked region a canvas of its own.
@@ -113,13 +113,15 @@ Connect KSamplerSelect and Manual Sigmas as you would on a custom sampler.
 ## How long it takes
 A 768p shot of 243 frames with 22 crops and two steps took 268 s at `refine_size` 448, including 116 s for the VAE and 107 s for sampling. The VAE uses 256 px tiles that overlap by at least 64 px. Two tiles across cover up to 448 px, three up to 640, and four up to 832. At 512 the same shot took 425 s with similar face quality. Connected regions are identified on the CPU. Cropping, feathering, alignment and blending use the GPU in batches and can fall back to the CPU.
 
-The main IMAGE output keeps the input dimensions and dtype. A float32 RGB frame takes 12 bytes per pixel. A 1536 × 2688 frame takes 47.25 MiB and 294 frames take 13.57 GiB. Under memory pressure, large CPU repairs can finish decoding before copying the full output in batches. Crops and large alignment buffers can use the ComfyUI temporary directory. When the canvas does not fit there, Windows checks available commit before allocating a paging-file-backed canvas. Temporary files are released with the last tensor reference.
+The main IMAGE output keeps the input dimensions and dtype. A float32 RGB frame takes 12 bytes per pixel. The node requests reusable memory from ComfyUI and copies the original frames in batches at the first paste. Both input and output need to fit.
 
 To compare a repair, connect `original_clips` and `refined_clips` to separate previews at the source frame rate. Each pair shows the same frames and crop. Pairs are ordered by source start frame as listed in the report. The refined clip shows the raw decode before alignment, color correction and feathering. Where two sampling windows overlap, it uses the raw frame from the window that commits that frame to the video.
 
-The first run caches the original and decoded crops together, even when only the finished video is connected. On ComfyUI versions with cache-provider support, the active Region Redraw node keeps its latest crop result independently of the finished video. Connect either crop output and queue again to read the same frames after ComfyUI has evicted the full redraw result. The crop cache holds references to the existing tensors. It makes no extra copy of the full video. Changing an input such as the seed requests a new generation. Restarting ComfyUI or clearing its memory releases the saved crops. Older ComfyUI versions rely on their native cache, and disabling caching disables reuse.
+To save a side-by-side comparison, connect both clips directly to Image Stitch, use zero spacing, then connect Create Video and Save Video. Each pair already has matching dimensions, so Arbor skips the redundant resize on this connection.
 
-Each output stores RGB pixels as float16. Together the two clips use `width × height × frames × 12` bytes per crop. For example, a pair of 24-frame crops at 768 × 768 contains 162 MiB of pixel data. Add the sizes of all crops for a multi-region repair.
+The first run keeps the original and decoded crops together in CPU memory, even when only the finished video is connected. On ComfyUI versions with cache-provider support, the active Region Redraw node keeps its latest crop result independently of the finished video. Connect either crop output and queue again to read the same frames after ComfyUI has evicted the full redraw result. The crop cache holds references to the existing tensors. It makes no extra copy of the full video. Changing an input such as the seed requests a new generation. Restarting ComfyUI or clearing its memory releases the saved crops. Older ComfyUI versions rely on their native cache, and disabling caching disables reuse.
+
+Each output stores RGB pixels as float16. Together the two clips use `width × height × frames × 12` bytes per crop. For example, a pair of 24-frame crops at 768 × 768 occupies 162 MiB of RAM. Add the sizes of all crops for a multi-region repair.
 
 When an older canvas is opened, its comparison wire now carries the original crops. Connect `refined_clips` to view the matching generated frames.
 

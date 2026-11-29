@@ -170,8 +170,8 @@ node("Arbor_H3RegionRedraw", en=dict(
             "temporal_blend": "Maximum number of tracked frames above max_size to use for a transition at a size crossing. The default is 8. Set to 0 to stop the repair at the size limit. Applies to ordinary and subject masks."},
     outputs=["The video with the regions redrawn and pasted back at the source resolution.",
              "One source clip per crop at the sampling size, in report order. Cached in CPU memory on the first run.",
-             "One line per region with its number, frames, position, size and repair status, followed by the crops in playback order.",
-             "The matching crops straight from the H3 VAE decoder, before alignment, color correction or feathering. Connect after a run to read the cached frames."],
+             "The matching crops straight from the H3 VAE decoder, before alignment, color correction or feathering. Connect after a run to read the cached frames.",
+             "One line per region with its number, frames, position, size and repair status, followed by the crops in playback order."],
     doc="""## What it is for
 A face a few dozen pixels wide is more than the model can draw at 2K. More tiles, more steps or a sharper guide don't change that: it still has the same pixels. This node gives each masked region a canvas of its own.
 
@@ -233,6 +233,8 @@ The main IMAGE output keeps the input dimensions and dtype. A float32 RGB frame 
 
 To compare a repair, connect `original_clips` and `refined_clips` to separate previews at the source frame rate. Each pair shows the same frames and crop. Pairs are ordered by source start frame as listed in the report. The refined clip shows the raw decode before alignment, color correction and feathering. Where two sampling windows overlap, it uses the raw frame from the window that commits that frame to the video.
 
+To save a side-by-side comparison, connect both clips directly to Image Stitch, use zero spacing, then connect Create Video and Save Video. Each pair already has matching dimensions, so Arbor skips the redundant resize on this connection.
+
 The first run keeps the original and decoded crops together in CPU memory, even when only the finished video is connected. On ComfyUI versions with cache-provider support, the active Region Redraw node keeps its latest crop result independently of the finished video. Connect either crop output and queue again to read the same frames after ComfyUI has evicted the full redraw result. The crop cache holds references to the existing tensors. It makes no extra copy of the full video. Changing an input such as the seed requests a new generation. Restarting ComfyUI or clearing its memory releases the saved crops. Older ComfyUI versions rely on their native cache, and disabling caching disables reuse.
 
 Each output stores RGB pixels as float16. Together the two clips use `width × height × frames × 12` bytes per crop. For example, a pair of 24-frame crops at 768 × 768 occupies 162 MiB of RAM. Add the sizes of all crops for a multi-region repair.
@@ -291,8 +293,8 @@ What is redrawn is drawn anew, not recovered. It can change between seeds.
             "temporal_blend": ("时间过渡帧数", "普通蒙版或主体蒙版跨越最大尺寸时，最多借用多少个仍有检测的超限帧逐渐改变重绘强度。默认 8 帧，设为 0 时在尺寸界限处直接停止或恢复修复。")},
     outputs=[("图像", "原分辨率的完整视频，已贴回修复区域。"),
              ("原片段", "从原视频裁出并放大到采样尺寸的画面。每个裁切框一段，顺序与报告一致，首次运行即缓存在 CPU 内存中。"),
-             ("报告", "每块区域一行，列出编号、帧范围、位置、尺寸和处理结果，之后按片段的播放顺序列出各裁切框。"),
-             ("精修片段", "与原片段一一对应的 H3 VAE 解码画面，取自对齐、校色和羽化之前。运行后再接线可以直接读取缓存帧。")],
+             ("精修片段", "与原片段一一对应的 H3 VAE 解码画面，取自对齐、校色和羽化之前。运行后再接线可以直接读取缓存帧。"),
+             ("报告", "每块区域一行，列出编号、帧范围、位置、尺寸和处理结果，之后按片段的播放顺序列出各裁切框。")],
     doc="""## 用途
 几十像素宽的脸，模型在 2K 画面里画不出来。多分块、加步数、锐化引导都改变不了这一点：它占的像素还是那么多。这个节点让蒙版里的每块区域都有自己的画布。
 
@@ -353,6 +355,8 @@ KSamplerSelect 和 Manual Sigmas 的接法与自定义采样器相同。
 主图像输出保留输入的尺寸和数据类型。float32 的 RGB 帧每像素占 12 字节。节点在首次回贴时分批复制原片，大尺寸 CPU 输出会先请求 ComfyUI 回收可用缓存。内存需要同时容纳输入和输出。
 
 要对比修复效果，可以给“原片段”和“精修片段”各接一个预览，使用原片帧率播放。每对片段使用相同的裁切框和帧范围，按原视频起始帧排序，对应帧号见报告。“精修片段”保留模型刚解码的画面，此时尚未对齐、校色或羽化。长片分窗采样时，重叠帧取实际负责回贴该帧的窗口所生成的原始画面。
+
+要保存左右对照视频，可以将两路片段直接接入“图像拼接”，间距设为 0，再接“创建视频”和“保存视频”。同一对裁片尺寸相同，Arbor 执行时会跳过这次重复缩放。
 
 首次运行即使只接成片，节点也会把原片段和解码后的精修片段保存在 CPU 内存中。在支持缓存扩展的 ComfyUI 版本上，当前局部重绘节点会单独保留最近一次生成的裁片。即使 ComfyUI 因内存压力回收了整片的重绘结果，之后接任一局部端口并执行工作流，仍可直接取回同一次生成的画面。裁片缓存复用已有张量，无需再复制整片。改变种子等输入会请求新的生成，重启 ComfyUI 或清理内存会释放裁片。旧版 ComfyUI 依赖原生缓存；关闭缓存后，每次执行都需要重新计算。
 
