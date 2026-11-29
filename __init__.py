@@ -29,10 +29,12 @@ NODES = [*nodes_image.NODES, *load_media.NODES, *nodes_files.NODES, *nodes_panel
 
 class ArborExtension(ComfyExtension):
     async def get_node_list(self):
-        return NODES
+        return [*NODES, *nodes_region.EXECUTION_NODES]
 
 
 async def comfy_entrypoint() -> ArborExtension:
     from .arbor.region_sam_prompt import register
+    from .arbor import region_clip_cache
     register()
+    await region_clip_cache.register()
     return ArborExtension()

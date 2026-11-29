@@ -1648,24 +1648,24 @@
       "temporal_blend": {
         "name": "temporal_blend",
         "tooltip": "Maximum number of tracked frames above max_size to use for a transition at a size crossing. The default is 8. Set to 0 to stop the repair at the size limit. Applies to ordinary and subject masks."
-      },
-      "compare": {
-        "name": "compare",
-        "tooltip": "Off by default. Enable to output a before-and-after clip for each crop. Enabling comparison uses additional time and memory. When off, nodes connected to the comparison output are skipped."
       }
     },
     "outputs": {
       "0": {
         "name": "images",
-        "tooltip": "The video with the regions redrawn."
+        "tooltip": "The video with the regions redrawn and pasted back at the source resolution."
       },
       "1": {
-        "name": "compare",
-        "tooltip": "With `compare` enabled, each clip shows a crop before and after the paste. Clips are ordered by their source start frame, listed in the report. Use the source frame rate for playback."
+        "name": "original_clips",
+        "tooltip": "One source clip per crop at the sampling size, in report order. Cached in CPU memory on the first run."
       },
       "2": {
         "name": "report",
-        "tooltip": "One line per region: number, frames, position, size and what was done. Then one line per crop, in the order of the clips."
+        "tooltip": "One line per region with its number, frames, position, size and repair status, followed by the crops in playback order."
+      },
+      "3": {
+        "name": "refined_clips",
+        "tooltip": "The matching crops straight from the H3 VAE decoder, before alignment, color correction or feathering. Connect after a run to read the cached frames."
       }
     }
   }

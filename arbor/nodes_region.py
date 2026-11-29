@@ -11,9 +11,11 @@ over where they were and feathered into the frames.
 """
 
 import bisect
+import copy
 import functools
 import logging
 import math
+import sys
 import time
 import zlib
 from collections import deque
@@ -107,6 +109,17 @@ def output_frames(images: torch.Tensor) -> torch.Tensor:
             memory_management.extra_ram_release(size + headroom)
         if hasattr(mm, "ensure_pin_budget"):
             mm.ensure_pin_budget(size)
+        if sys.platform == "win32" and images.device.type == "cpu":
+            from .region_frame_storage import windows_anonymous_frames
+            try:
+                out = windows_anonymous_frames(images.shape, images.dtype)
+            except MemoryError:
+                if hasattr(memory_management, "extra_ram_release"):
+                    memory_management.extra_ram_release(size + headroom, free_active=True)
+                if hasattr(mm, "free_pins"):
+                    mm.free_pins(size, evict_active=True)
+                out = windows_anonymous_frames(images.shape, images.dtype)
+            return _fill_canvas(out, images, mm.throw_exception_if_processing_interrupted)
     try:
         out = torch.empty(images.shape, dtype=images.dtype, device=device)
     except RuntimeError as exc:
@@ -121,9 +134,13 @@ def output_frames(images: torch.Tensor) -> torch.Tensor:
         else:
             mm.soft_empty_cache()
         out = torch.empty(images.shape, dtype=images.dtype, device=device)
+    return _fill_canvas(out, images, mm.throw_exception_if_processing_interrupted)
+
+
+def _fill_canvas(out, images, check_interrupt):
     step = at_once(*images.shape[1:3])
     for start in range(0, len(out), step):
-        mm.throw_exception_if_processing_interrupted()
+        check_interrupt()
         out[start:start + step].copy_(images[start:start + step])
     return out
 
@@ -145,6 +162,8 @@ def stretches(keys: list, most: int):
 class PackedMask:
     """CPU [frames, height, width] binary mask with eight horizontal pixels per byte."""
 
+    dtype = torch.bool
+
     def __init__(self, data, width):
         self.data, self.width = data, width
         self.shape = (*data.shape[:2], width)
@@ -160,6 +179,17 @@ class PackedMask:
 
     def view(self, span):
         return PackedMask(self.data[span], self.width)
+
+    def __len__(self):
+        return len(self.data)
+
+    def pad_frames(self, before, after):
+        return PackedMask(F.pad(self.data, (0, 0, 0, 0, before, after)), self.width)
+
+    def subsample(self, step):
+        cols = torch.arange(0, self.width, step)
+        byte = self.data[:, ::step].index_select(-1, cols // 8)
+        return ((byte >> (cols % 8).byte()) & 1).bool()
 
     def __getitem__(self, span):
         bits = np.unpackbits(self.data[span].numpy(), axis=-1, count=self.width, bitorder="little")
@@ -1006,7 +1036,41 @@ def offsets(before: torch.Tensor, after: torch.Tensor, weight: torch.Tensor, lev
 
 
 @gpu_first
-def align(before: torch.Tensor, after: torch.Tensor, areas: list, *, device) -> tuple[torch.Tensor, float]:
+def align(before: torch.Tensor, after: torch.Tensor, areas: list, *, device, spill=None) -> tuple[torch.Tensor, float]:
+    if spill is not None and after.numel() * 4 >= 256 * 1024 ** 2:
+        from comfy.model_management import throw_exception_if_processing_interrupted
+        from .region_frame_storage import mapped_frame_chunks, windows_anonymous_frames
+        if sys.platform == "win32":
+            # Alignment is consumed by the current paste. Only its one window needs backing.
+            try:
+                out = windows_anonymous_frames(after.shape, torch.float32, reserve_bytes=1024 ** 3)
+            except MemoryError:
+                pass
+            else:
+                return _align_frames(before, after, areas, device=device, contiguous_output=True, out=out)
+        largest = 0.0
+
+        def blocks():
+            nonlocal largest
+            # offsets() tests convergence across its batch. Preserve the exact original batches.
+            step = at_once(*after.shape[1:3])
+            for i in range(0, len(after), step):
+                span = slice(i, i + step)
+                masks = [a.view(span) if isinstance(a, PackedMask) else a[span] for a in areas]
+                pixels, moved = _align_frames(before[span], after[span], masks, device=device, contiguous_output=True)
+                largest = max(largest, moved)
+                yield pixels
+                del pixels
+
+        result = mapped_frame_chunks(after.shape, torch.float32, blocks, spill.directory,
+                                     check_interrupt=throw_exception_if_processing_interrupted)
+        if result is not None:
+            return result, largest
+    return _align_frames(before, after, areas, device=device, contiguous_output=spill is not None)
+
+
+def _align_frames(before: torch.Tensor, after: torch.Tensor, areas: list, *, device,
+                  contiguous_output=False, out=None) -> tuple[torch.Tensor, float]:
     """after [n, h, w, c] with each region of each frame moved by the fraction of a pixel or the few pixels, and brought
     back to the size, that lay it over before (areas: one [n, h, w] per region). A redraw of something that should stay
     put can come out a little off, or a little larger or smaller, from frame to frame; pasted back, the region then
@@ -1015,7 +1079,13 @@ def align(before: torch.Tensor, after: torch.Tensor, areas: list, *, device) -> 
     made at a region's edge, in canvas pixels."""
     h, w = areas[0].shape[1:]
     most, step = ALIGN_MOST * min(h, w), at_once(h, w)
-    out = torch.empty_like(after, dtype=torch.float32, device="cpu")
+    if out is None:
+        if contiguous_output and sys.platform == "win32" and after.numel() * 4 >= 256 * 1024 ** 2:
+            from .region_frame_storage import windows_anonymous_frames
+            out = windows_anonymous_frames(after.shape, torch.float32)
+        else:
+            layout = torch.contiguous_format if contiguous_output else torch.preserve_format
+            out = torch.empty_like(after, dtype=torch.float32, device="cpu", memory_format=layout)
     largest = 0.0
     for c in range(0, len(after), step):
         b = before[c:c + step].to(device, torch.float32).mean(-1)[:, None]
@@ -1048,15 +1118,15 @@ def align(before: torch.Tensor, after: torch.Tensor, areas: list, *, device) -> 
             t = total.movedim(1, -1)
             mix = torch.where(t > 1e-4, mix / t.clamp(min=1e-4), x) * t.clamp(max=1) + x * (1 - t.clamp(max=1))
             del t
-        out[c:c + step].copy_(mix)
+        out[c:c + step].copy_(mix.contiguous() if contiguous_output else mix)
         del mix, total, b, a, x
     return out, largest
 
 
-def drift(before: torch.Tensor, after: torch.Tensor, area: torch.Tensor) -> torch.Tensor:
+def drift(before: torch.Tensor, after: torch.Tensor, area: torch.Tensor | PackedMask) -> torch.Tensor:
     """[3]: how far the colours moved outside area, where nothing was redrawn. That is the VAE's doing, and is taken
     back out of the whole crop when it is pasted. Every fourth pixel each way tells as much as all of them."""
-    rest = ~area[:, ::4, ::4]
+    rest = ~(area.subsample(4) if isinstance(area, PackedMask) else area[:, ::4, ::4])
     delta = before[:, ::4, ::4].to(dtype=torch.float32, copy=True)
     delta.sub_(after[:, ::4, ::4].float()).mul_(rest[..., None])
     moved = delta.sum((0, 1, 2), dtype=torch.float64)
@@ -1171,12 +1241,20 @@ def before_after(before: torch.Tensor, after: torch.Tensor) -> torch.Tensor:
 
 # ======================================================================= redrawing
 
-def latent_area(area: torch.Tensor, shape: tuple, vae) -> torch.Tensor:
+def latent_area(area: torch.Tensor | PackedMask, shape: tuple, vae) -> torch.Tensor:
     """[n, h, w] area down to latents of [frames, h, w]: a latent is in it if any pixel it holds is. The VAE says which
     frames make up each latent: H3's first takes 1 and the next four 4, in chunks of 17, and the last takes what is left."""
     coder = getattr(vae, "first_stage_model", None)
     ratio, chunk = getattr(coder, "vae_ratio_t", None), getattr(coder, "tokens_chunk_size", None)
     if not ratio or not chunk:
+        if isinstance(area, PackedMask):
+            frames = []
+            for i in range(shape[0]):
+                start = i * len(area) // shape[0]
+                stop = ((i + 1) * len(area) + shape[0] - 1) // shape[0]
+                active = area[start:stop].any(0)
+                frames.append(F.adaptive_max_pool2d(active[None].float(), shape[1:])[0])
+            return torch.stack(frames)
         return F.adaptive_max_pool3d(area[None, None].float(), shape)[0, 0]
     h, w = shape[1:]
     # For the H3 canvas every spatial latent covers one rectangle of whole pixels.
@@ -1205,22 +1283,28 @@ def _hold_to(x: torch.Tensor, frames: int) -> torch.Tensor:
 class Clip(NamedTuple):
     """Frames to redraw: pixels [n, H, W, 3], where in them (area [n, H, W]), from which conditioning and seed."""
     pixels: torch.Tensor
-    area: torch.Tensor
+    area: torch.Tensor | PackedMask
     cond: list
     seed: int
     temporal: tuple = ()  # per-region (packed spatial support or None for the whole mask, frame gains)
     isolate: bool = False  # a reference subject entering or leaving its own track
 
 
-def _reel_frames(tensors, spans, count, dtype):
+def _reel_frames(tensors, spans, count, dtype, *, normalize=False):
     """Copy clips and their held end frames straight into the final H3-aligned buffer."""
     out = torch.empty((count, *tensors[0].shape[1:]), dtype=dtype, device="cpu")
     at = 0
     for frames, span in zip(tensors, spans):
-        out[at:at + len(frames)].copy_(frames)
-        out[at + len(frames):at + span].copy_(frames[-1:])
+        dest = out[at:at + len(frames)]
+        if normalize:
+            # Both ends are CPU half tensors. Write x * 2 - 1 into the encoder's only reel buffer.
+            torch.mul(frames, 2.0, out=dest)
+            dest.sub_(1.0)
+        else:
+            dest.copy_(frames)
+        out[at + len(frames):at + span].copy_(dest[-1:])
         at += span
-    out[at:].copy_(tensors[-1][-1:])
+    out[at:].copy_(out[at - 1:at])
     return out
 
 
@@ -1243,9 +1327,20 @@ def _native_half_input(vae):
     if (getattr(vae.encode, "__func__", None) is not VAE.encode or
             getattr(vae.vae_encode_crop_pixels, "__func__", None) is not VAE.vae_encode_crop_pixels):
         return False
+    if "_encode_tiled_owned" in vars(vae) or "encode_tiled_3d" in vars(vae):
+        return False
     affine = (lambda x: x * 2.0 - 1.0).__code__
     transform = getattr(vae.process_input, "__code__", None)
     return transform is not None and transform.co_code == affine.co_code and transform.co_consts == affine.co_consts
+
+
+def _normalized_half_encoder(vae):
+    """Only the encoder facade changes. Its model and patcher stay shared with the original VAE."""
+    encoder = copy.copy(vae)
+    # Both the normal path and its OOM/tiled retry read the same already-normalized reel.
+    # A shared workflow VAE must still normalize its own ordinary [0, 1] input.
+    encoder.process_input = lambda pixels: pixels
+    return encoder
 
 
 def reels(clips: list[Clip], clip_length) -> list[list[int]]:
@@ -1305,8 +1400,30 @@ def apply_temporal_mask(inside, clips, members, spans, vae):
         offset += tokens
 
 
+def _crop_decoder(vae):
+    """Stock H3 writes finalized RGB into the supplied buffer. Store those writes in the crop's final dtype."""
+    try:
+        from comfy.sd import VAE
+        from comfy.ldm.minimax.vae import MiniMaxH3VideoVAE
+    except ImportError:
+        return vae
+    if type(vae) is not VAE or type(vae.first_stage_model) is not MiniMaxH3VideoVAE:
+        return vae
+    identity = (lambda x: x).__code__
+    transform = getattr(vae.process_output, "__code__", None)
+    if (not vae.handles_tiling or not getattr(vae.first_stage_model, "comfy_has_chunked_io", False)
+            or vae.output_device.type != "cpu" or vae.vae_output_dtype() != torch.float32
+            or getattr(vae.decode, "__func__", None) is not VAE.decode or "_decode_tiled_owned" in vars(vae)
+            or transform is None or transform.co_code != identity.co_code or transform.co_consts != identity.co_consts):
+        return vae
+    decoder = copy.copy(vae)
+    decoder.vae_output_dtype = lambda: torch.float16
+    return decoder
+
+
 def _decoded_crops(vae, sampled, lengths, clip_length, tokens, encode_time, sample_time):
     """Decode in reel order and release frames to the caller in crop order. A reel can hold non-neighbours."""
+    vae = _crop_decoder(vae)
     pending, wanted, decoded = {}, 0, 0
     decode_time, reels_count = 0.0, len(sampled)
     while sampled:
@@ -1348,6 +1465,7 @@ def redraw_batch(model, vae, clips: list[Clip], sampler, sigmas: torch.Tensor, p
     clip_length, tokens = getattr(coder, "clip_length", None), getattr(coder, "tokens_chunk_size", None)
     groups = reels(clips, clip_length if tokens else None)
     native_half = _native_half_input(vae)
+    prepared_encoder = _normalized_half_encoder(vae) if native_half else None
     t0 = time.perf_counter()
     staged = deque()
     for members in groups:
@@ -1358,15 +1476,24 @@ def redraw_batch(model, vae, clips: list[Clip], sampler, sigmas: torch.Tensor, p
         count, _, audio_t = temporal_shape(sum(spans))
         sources = [clips[i].pixels for i in members]
         dtype = torch.float16 if native_half and all(x.dtype == torch.float16 for x in sources) else torch.float32
-        pixels = _reel_frames(sources, spans, count, dtype)
-        video = vae.encode(pixels).cpu()
+        # Channel padding, custom VAEs, and non-CPU inputs keep ComfyUI's input transform.
+        normalize = (dtype == torch.float16 and sources[0].shape[-1] == getattr(vae, "output_channels", None)
+                     and all(x.device.type == "cpu" and not x.requires_grad for x in sources))
+        pixels = _reel_frames(sources, spans, count, dtype, normalize=normalize)
+        encoder = prepared_encoder if normalize else vae
+        video = encoder.encode(pixels).cpu()
         del pixels
         # The H3 temporal maximum reads the last available frame past the end. A held tail of
         # identical masks has exactly that maximum, so a single crop can use its original mask.
         if len(members) == 1 and tokens and getattr(coder, "vae_ratio_t", None):
             area = clips[members[0]].area
         else:
-            area = _reel_frames([clips[i].area for i in members], spans, count, clips[members[0]].area.dtype)
+            areas = [clips[i].area for i in members]
+            if all(isinstance(a, PackedMask) for a in areas):
+                area = PackedMask(_reel_frames([a.data for a in areas], spans, count, torch.uint8), areas[0].width)
+            else:
+                area = _reel_frames([a[:] if isinstance(a, PackedMask) else a for a in areas],
+                                    spans, count, areas[0].dtype)
         audio = video.new_zeros((1, 32, 2, audio_t))
         inside = latent_area(area, tuple(video.shape[-3:]), vae).to(video)
         if any(clips[i].temporal for i in members):
@@ -1401,8 +1528,9 @@ class Job:
     crop: Crop
     start: int            # of the crop's frames
     pixels: torch.Tensor  # [n, H, W, 3] on the canvas, half precision
-    area: torch.Tensor    # [n, H, W] bool: what is redrawn
+    area: torch.Tensor | PackedMask    # [n, H, W] bool: what is redrawn
     parts: list = field(default_factory=list)  # each region's own area, when regions share the crop
+    source_mapped: bool = False
 
 
 class Stopwatch(dict):
@@ -1417,7 +1545,7 @@ class Stopwatch(dict):
 
 
 def cut(images: torch.Tensor, crop: Crop, start: int, count: int, paste: str, grow: float, feather: float,
-        keep: torch.Tensor | PackedMask | None) -> Job:
+        keep: torch.Tensor | PackedMask | None, *, pack_area=False) -> Job:
     """count of a crop's frames from its start-th on, out of the video and enlarged, with what of them is redrawn."""
     if crop.weights is None:
         def weights(group):
@@ -1434,7 +1562,7 @@ def cut(images: torch.Tensor, crop: Crop, start: int, count: int, paste: str, gr
     span = slice(start, start + count)
     log.info("H3 Region Redraw: %s", crop.text)
     return Job(crop, start, windows(images, crop.frames[span], crop.pos, crop.shape),
-               on_canvas(crop.weights, crop.shape, span=span), [p.view(span) for p in crop.parts])
+               on_canvas(crop.weights, crop.shape, span=span, packed=pack_area), [p.view(span) for p in crop.parts])
 
 
 def boundary_clip(job: Job, images, shots, transition, condition, seed):
@@ -1475,15 +1603,18 @@ def boundary_clip(job: Job, images, shots, transition, condition, seed):
             frames = list(range(last + 1, last + after + 1))
             pieces.append(windows(images, frames, dict.fromkeys(frames, crop.pos[last]), crop.shape))
         pixels = torch.cat(pieces)
-        area = F.pad(job.area, (0, 0, 0, 0, before, after))
-        # The paste job and sampler share the enlarged allocation. A batch must not retain
-        # separate copies of every unpadded source crop while its model/VAE inference runs.
-        job.pixels, job.area = pixels[before:before + count], area[before:before + count]
+        area = (job.area.pad_frames(before, after) if isinstance(job.area, PackedMask)
+                else F.pad(job.area, (0, 0, 0, 0, before, after)))
+        # Reuse the compact source mapping for paste. In RAM, share the sampler's allocation.
+        centre = slice(before, before + count)
+        if not job.source_mapped:
+            job.pixels = pixels[centre]
+        job.area = area.view(centre) if isinstance(area, PackedMask) else area[centre]
     temporal = []
     for i, gains in enumerate(strengths):
         part = job.parts[i] if job.parts else None
         if part is not None and (before or after):
-            part = PackedMask(F.pad(part.data, (0, 0, 0, 0, before, after)), part.width)
+            part = part.pad_frames(before, after)
         temporal.append((part, [0.0] * before + gains + [0.0] * after))
     return Clip(pixels, area, condition, seed, tuple(temporal), bool(crop.subject)), before
 
@@ -1530,12 +1661,13 @@ def paste_report(crop: Crop, temporal_blend: int = 0, clip_number: int | None = 
 
 
 def put_back(images: torch.Tensor, job: Job, new: torch.Tensor, clock: Stopwatch,
-             previous, hold: int, compare: bool):
+             previous, hold: int, compare: bool, *, spill=None):
     """Paste each source frame once. Keep only this window's uncommitted tail for the next one."""
     crop = job.crop
     if not crop.subject:  # what is repaired should stay where it was; a subject may be drawn anew
         with clock("aligned"):
-            new, moved = align(job.pixels, new, job.parts or [job.area])
+            areas = job.parts or [job.area]
+            new, moved = align(job.pixels, new, areas, spill=spill) if spill is not None else align(job.pixels, new, areas)
         log.info("H3 Region Redraw: %s, frames %d-%d moved back by up to %.1f px", crop.who, crop.frames[job.start],
                  crop.frames[job.start + len(new) - 1], moved)
     with clock("pasted"):
@@ -1543,6 +1675,10 @@ def put_back(images: torch.Tensor, job: Job, new: torch.Tensor, clock: Stopwatch
         if previous is not None:
             left, left_shift = previous
             overlap = len(left)
+            if crop.subject and spill is not None:
+                # The raw multi-window preview owns these decoded frames until assembly.
+                # A subject bypasses align(), which otherwise creates an independent output.
+                new = new.clone()
             # Each window has its own VAE colour correction. Express both in this window's colour space.
             left = left.float().add_(left_shift - shift)
             t = torch.arange(1, overlap + 1, device=new.device, dtype=torch.float32) / (overlap + 1)
@@ -1559,20 +1695,71 @@ def put_back(images: torch.Tensor, job: Job, new: torch.Tensor, clock: Stopwatch
     return preview, tail
 
 
+def store_clip(clips: dict, job: Job, pixels: torch.Tensor, hold: int, *, spill=None):
+    """Keep the committed part of a raw window, before alignment or overlap blending changes its pixels."""
+    crop = job.crop
+    count = len(pixels) - hold
+    pixels = pixels.detach()
+    if len(crop.frames) == len(pixels):
+        frames = pixels.to(device="cpu", dtype=torch.float16)
+        # Source anchors and VAE padding may share this allocation. Release frames outside the clip.
+        if spill is not None:
+            frames = spill.clip(frames)
+        if frames.untyped_storage().nbytes() != frames.nbytes:
+            frames = frames.clone(memory_format=torch.contiguous_format)
+        clips[crop.number] = frames
+    elif spill is not None:
+        from .region_spill import ClipWindows
+        if job.start == 0:
+            clips[crop.number] = ClipWindows(len(crop.frames))
+        clips[crop.number].add(job.start, pixels, hold)
+    else:
+        if job.start == 0:
+            clips[crop.number] = torch.empty((len(crop.frames), *pixels.shape[1:]), device="cpu", dtype=torch.float16)
+        clips[crop.number][job.start:job.start + count].copy_(pixels[:count])
+
+
 def refine(images: torch.Tensor, crops: list[Crop], redraw, paste: str = "mask", grow: float = GROW,
            feather: float = FEATHER, keep: torch.Tensor | PackedMask | None = None, compare: bool = False,
-           *, copy_output: bool = False, temporal_blend: int = 0) -> tuple[torch.Tensor, list]:
+           *, copy_output: bool = False, temporal_blend: int = 0, original_clips: dict | None = None,
+           refined_clips: dict | None = None, pack_areas=False, after_decode=None) -> tuple[torch.Tensor, list]:
     """Cut every crop out of images, redraw them a few at a time with redraw([Job]) -> [frames], and feather them
     back, in place. keep is what stays as it is around a repair; a subject is pasted over it. With compare, returns
     per crop before beside after at the canvas size along with the output frames."""
     jobs = [(crop, s, count, hold) for crop in crops for s, count, hold in redraw_spans(crop, temporal_blend)]
     output, tail = images, None
+    from .region_spill import RegionSpill
+    spill = RegionSpill.for_images(images) if copy_output and jobs else None
     compares, clock = {c.number: [] for c in crops} if compare else {}, Stopwatch()
+    deferred = deque()
+
+    def paste_window(job, new, hold):
+        nonlocal output, tail
+        if copy_output and output is images:
+            mapped = spill.copy(images, canvas=True) if spill is not None else None
+            output = output_frames(images) if mapped is None else mapped
+        preview, tail = put_back(output, job, new, clock, tail, hold, compare, spill=spill)
+        if compare:
+            compares[job.crop.number].append(preview)
+        if job.start + len(new) == len(job.crop.frames):
+            job.crop.weights = None
+            job.crop.paste_weights = None
+            job.crop.parts.clear()
+
     for c in range(0, len(jobs), CHUNK):
         batch = jobs[c:c + CHUNK]
+        # A large reel can keep its masks packed through both VAE padding and latent pooling.
+        packed = pack_areas and sum(n * math.prod(crop.shape) for crop, _, n, _ in batch) >= 64 * 1024 ** 2
         with clock("cut"):
-            ready = [cut(images, crop, s, n, paste, grow, feather, None if crop.subject else keep)
-                     for crop, s, n, _ in batch]
+            ready = []
+            for crop, s, n, _ in batch:
+                job = cut(images, crop, s, n, paste, grow, feather, None if crop.subject else keep, pack_area=packed)
+                if spill is not None:
+                    mapped = spill.clip(job.pixels)
+                    job.source_mapped = mapped is not job.pixels
+                    job.pixels = mapped
+                    del mapped
+                ready.append(job)
         with clock("redrawn"):
             redrawn = redraw(ready)
         pending = deque(ready)
@@ -1581,18 +1768,48 @@ def refine(images: torch.Tensor, crops: list[Crop], redraw, paste: str = "mask",
         for _, _, _, hold in batch:
             with clock("redrawn"):
                 new = take()
-            if copy_output and output is images:
-                output = output_frames(images)
             job = pending.popleft()
-            preview, tail = put_back(output, job, new, clock, tail, hold, compare)
-            if compare:
-                compares[job.crop.number].append(preview)
-            if job.start + len(new) == len(job.crop.frames):
-                job.crop.weights = None
-                job.crop.paste_weights = None
-                job.crop.parts.clear()
+            split = spill is not None and len(new) != len(job.crop.frames)
+            if split:
+                new = spill.clip(new)
+            if original_clips is not None:
+                # Ordinary one-window source clips already own the file mapping made at cut time.
+                single_window = len(job.crop.frames) == len(job.pixels)
+                assembled = not single_window or job.pixels.untyped_storage().nbytes() != job.pixels.nbytes
+                store_clip(original_clips, job, job.pixels, hold, spill=spill if assembled else None)
+                if single_window:
+                    # Paste from the same source frames, freeing any sampling-only anchors.
+                    job.pixels = original_clips[job.crop.number]
+            if refined_clips is not None:
+                store_clip(refined_clips, job, new, hold, spill=spill)
+            if spill is None:
+                paste_window(job, new, hold)
+            else:
+                # The two clip ports already retain the decoded pixels. Composite in the same order
+                # after all reels finish so the full IMAGE never overlaps H3 sampling or VAE decoding.
+                if refined_clips is not None and len(new) == len(job.crop.frames) and new.dtype == torch.float16:
+                    new = refined_clips[job.crop.number]
+                elif not split:
+                    new = spill.clip(new)
+                deferred.append((job, new, hold))
             del job, new
         del take
+        # Legacy compare workflows do not retain the source crops as outputs. Release
+        # each batch's source working set when later batches still need to be sampled.
+        if original_clips is None and c + len(batch) < len(jobs):
+            while deferred:
+                paste_window(*deferred.popleft())
+    if deferred and after_decode is not None:
+        after_decode()
+    while deferred:
+        paste_window(*deferred.popleft())
+    if spill is not None:
+        from comfy.model_management import throw_exception_if_processing_interrupted
+        from .region_spill import ClipWindows
+        for clips in (original_clips, refined_clips):
+            for number, windows_ in (clips or {}).items():
+                if isinstance(windows_, ClipWindows):
+                    clips[number] = windows_.finish(spill, check_interrupt=throw_exception_if_processing_interrupted)
     log.info("H3 Region Redraw: crops cut %.0f s, redrawn %.0f s, aligned %.0f s, pasted %.0f s",
              *(clock.get(k, 0.0) for k in ("cut", "redrawn", "aligned", "pasted")))
     return output, [c[0] if len(c) == 1 else torch.cat(c) for c in compares.values()]
@@ -1643,6 +1860,43 @@ def release_finished_text_encoder(clip, model):
             and encoder is not model and not encoder.is_clone(model)
             and encoder.model_size() + model.model_size() > mm.get_total_memory(device)):
         unload(encoder, unload_additional_models=False)
+
+
+def release_finished_sampler_ram(model, output_bytes, *, output_pending, label="denoiser host staging before decode"):
+    """Give the completed denoiser's host staging back to a large CPU composite under RAM pressure."""
+    if output_bytes < 1024 ** 3:
+        return
+    from comfy import memory_management, model_management as mm
+    from comfy.model_patcher import ModelPatcher
+
+    release = getattr(model, "partially_unload_ram", None)
+    if (not isinstance(model, ModelPatcher) or not callable(release) or not model.is_dynamic()
+            or mm.intermediate_device().type != "cpu"):
+        return
+    target = max(2 * 1024 ** 3, getattr(memory_management, "RAM_CACHE_HEADROOM", 0))
+    if output_pending:
+        target += output_bytes
+    shortfall = target - mm.get_free_memory(torch.device("cpu"))
+    if shortfall > 0:
+        freed = release(shortfall)
+        if freed:
+            log.info("H3 Region Redraw: released %.2f GiB of %s", freed / 1024 ** 3, label)
+
+
+def release_before_paste(model, vae, output_bytes):
+    """Large CPU composites can now release their own finished H3 models before the canvas is allocated."""
+    from comfy import model_management as mm
+    from comfy.model_patcher import ModelPatcher
+
+    if mm.get_free_memory(torch.device("cpu")) >= output_bytes + 2 * 1024 ** 3:
+        return
+    for patcher in (model, getattr(vae, "patcher", None)):
+        if not isinstance(patcher, ModelPatcher) or patcher.load_device.type != "cuda" or not patcher.is_dynamic():
+            continue
+        release_finished_sampler_ram(patcher, output_bytes, output_pending=True, label="host staging before paste")
+        unload = getattr(mm, "unload_model_and_clones", None)
+        if callable(unload):
+            unload(patcher, unload_additional_models=False)
 
 
 def select_regions(subjects, masks, height, width, shots, max_size, paste="mask", *, temporal_blend=TEMPORAL_BLEND,
@@ -1740,15 +1994,13 @@ class H3RegionRedraw(IO.ComfyNode):
                             tooltip="Softness of the pasted edge, as a share of the region's size"),
              IO.Int.Input("temporal_blend", optional=True, default=TEMPORAL_BLEND, min=0, max=32, step=1,
                           tooltip="Extra tracked frames on the oversized side of a max_size crossing. H3 eases the "
-                                  "repair over these existing frames for region and subject masks. 0 cuts at the size limit."),
-             IO.Boolean.Input("compare", optional=True, default=False,
-                              tooltip="Also make the compare output: each crop before and after. Off unless you want to "
-                                      "look at them: the clips take several GB of memory")],
+                                  "repair over these existing frames for region and subject masks. 0 cuts at the size limit.")],
             [IO.Image.Output(display_name="images"),
-             IO.Image.Output(display_name="compare", is_output_list=True,
-                             tooltip="Each crop before and after, one clip per crop at the canvas size, when compare "
-                                     "is on"),
-             IO.String.Output(display_name="report")],
+             IO.Image.Output(display_name="original_clips", is_output_list=True,
+                             tooltip="Source crop for each repaired region, at the sampling size, in report order."),
+             IO.String.Output(display_name="report"),
+             IO.Image.Output(display_name="refined_clips", is_output_list=True,
+                             tooltip="Matching crops as decoded by H3, before alignment, color correction and feathering.")],
             ["face", "small face", "face fix", "face detailer", "adetailer", "h3", "refine", "mask", "inpaint", "replace",
              "region", "detail"],
             input_list=False, accept_all_inputs=True)
@@ -1762,7 +2014,7 @@ class H3RegionRedraw(IO.ComfyNode):
 
     @classmethod
     def execute(cls, model, vae, clip, images, sampler, sigmas, denoise, prompt, seed, refine_size, context, max_size,
-                group_size, paste, grow, feather, compare=False, masks=None, subject_masks=None,
+                group_size, paste, grow, feather, compare=None, masks=None, subject_masks=None,
                 subject_references=None, temporal_blend=TEMPORAL_BLEND, *, _sam3_track=None, _sam3_indices="",
                 **legacy_inputs) -> IO.NodeOutput:
         # ComfyUI forwards linked inputs from older API prompts even after removal from the schema.
@@ -1770,8 +2022,10 @@ class H3RegionRedraw(IO.ComfyNode):
         from comfy.utils import ProgressBar
         from comfy_execution.graph_utils import ExecutionBlocker
 
-        # without clips, what is connected to the compare output does not run; it says why when compare is merely off
-        no_clips = ExecutionBlocker(None if compare else "Region Redraw: turn compare on to get the compare clips")
+        # In a saved API prompt an explicit compare switch still controls the old side-by-side output on slot 1.
+        no_clips = ExecutionBlocker(None)
+        no_originals = (ExecutionBlocker("Region Redraw: turn compare on to get the compare clips")
+                        if compare is False else no_clips)
 
         n, height, width = images.shape[:3]
         sam_masks = separate_sam_masks(group_size, _sam3_track, _sam3_indices, n)
@@ -1792,7 +2046,7 @@ class H3RegionRedraw(IO.ComfyNode):
         if sigmas is not None and len(sigmas) < 2:
             text += "\ndenoise 0 leaves everything as it was"
         if not chosen or sigmas is None or len(sigmas) < 2:
-            return IO.NodeOutput(images, no_clips, text)
+            return IO.NodeOutput(images, no_originals, text, no_clips)
 
         planned = time.perf_counter()
         crops = plan_crops(group_runs(chosen, group_size, refine_size, context, smallest(height, width)), height,
@@ -1824,8 +2078,10 @@ class H3RegionRedraw(IO.ComfyNode):
         encoded = time.perf_counter()
         windows_to_sample = sum(len(redraw_spans(c)) for c in crops)
         bar = ProgressBar(windows_to_sample * (len(sigmas) - 1))
+        remaining_windows = windows_to_sample
 
         def redraw(jobs):
+            nonlocal remaining_windows
             throw_exception_if_processing_interrupted()
             # cut() has cached weights for these crops' entire runs, including any later time slices.
             clips, spans = [], []
@@ -1837,16 +2093,76 @@ class H3RegionRedraw(IO.ComfyNode):
                 clips.append(item)
                 spans.append(slice(before, before + len(job.pixels)))
             drawn = redraw_batch(model, vae, clips, sampler, sigmas, bar.update, stream=True)
+            remaining_windows -= len(jobs)
+            if remaining_windows == 0:
+                release_finished_sampler_ram(model, images.nbytes, output_pending=len(jobs) == windows_to_sample)
             return (frames[span] for frames, span in zip(drawn, spans))
 
-        out, compares = refine(images, crops, redraw, paste, grow, feather, keep, compare, copy_output=True)
+        # Comfy caches the entire output tuple. Capture decoded pixels before paste even if the first run
+        # only requests the finished video, so connecting a clip later reads exactly that generation.
+        originals = {} if compare is None else None
+        refined = {}
+        out, compares = refine(images, crops, redraw, paste, grow, feather, keep, bool(compare), copy_output=True,
+                               original_clips=originals, refined_clips=refined, pack_areas=True,
+                               after_decode=lambda: release_before_paste(model, vae, images.nbytes))
         log.info("H3 Region Redraw: plan %.0f s, prompt %.0f s, %d crops %.0f s", planned - start, encoded - planned,
                  len(crops), time.perf_counter() - encoded)
         # Sampling and seed offsets use processing order. Present the results in source-frame order.
         chronological = sorted(crops, key=lambda c: c.frames[0])
-        previews = [compares[c.number] for c in chronological] if compares else no_clips
+        source_clips = compares or originals
+        source_clips = [source_clips[c.number] for c in chronological] if source_clips else no_originals
+        generated_clips = [refined[c.number] for c in chronological] if refined else no_clips
         reports = [paste_report(c, clip_number=i) for i, c in enumerate(chronological, 1)]
-        return IO.NodeOutput(out, previews, "\n".join([text, "", *reports]))
+        return IO.NodeOutput(out, source_clips, "\n".join([text, "", *reports]), generated_clips)
 
 
 NODES = [H3RegionRedraw]
+
+# ComfyUI evicts whole nodes under RAM pressure. Keep the reusable crop outputs in their
+# own cache entry so reading a crop does not require the much larger composited video.
+REGION_CLIPS = IO.Custom("ARBOR_H3_REGION_CLIPS")
+
+
+class H3RegionRun(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return replace(H3RegionRedraw.define_schema(), node_id="Arbor_H3RegionRun", display_name="H3 Region Redraw (execution)",
+                       is_dev_only=True, search_aliases=[], outputs=[IO.Image.Output(), REGION_CLIPS.Output()])
+
+    @classmethod
+    def check_lazy_status(cls, **inputs):
+        return H3RegionRedraw.check_lazy_status(**inputs)
+
+    @classmethod
+    def execute(cls, **inputs):
+        images, originals, report, refined = H3RegionRedraw.execute(**inputs).result
+        return IO.NodeOutput(images, (originals, report, refined))
+
+
+class H3RegionClips(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return schema("Arbor_H3RegionClips", "H3 Region Clip Outputs", CAT_SAMPLING,
+                      "The local crops and report from one redraw.", [REGION_CLIPS.Input("bundle")],
+                      [IO.Boolean.Output(display_name="ready"), IO.Image.Output(is_output_list=True),
+                       IO.String.Output(), IO.Image.Output(is_output_list=True)], input_list=False, is_dev_only=True)
+
+    @classmethod
+    def execute(cls, bundle):
+        return IO.NodeOutput(True, *bundle)
+
+
+class H3RegionVideo(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return schema("Arbor_H3RegionVideo", "H3 Region Video Output", CAT_SAMPLING,
+                      "Release the finished video after its matching crop outputs have been cached.",
+                      [IO.Image.Input("images"), IO.Boolean.Input("ready", force_input=True)], [IO.Image.Output()],
+                      input_list=False, is_dev_only=True)
+
+    @classmethod
+    def execute(cls, images, ready):
+        return IO.NodeOutput(images)
+
+
+EXECUTION_NODES = [H3RegionRun, H3RegionClips, H3RegionVideo]

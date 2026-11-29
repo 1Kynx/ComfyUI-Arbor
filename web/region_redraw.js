@@ -1,10 +1,26 @@
 import { app } from "../../scripts/app.js";
 
-// Older positional arrays start with denoise. The current layout starts with the prompt string.
-const legacyWidgetNames = [
-  "denoise", "prompt", "seed", "control_after_generate", "refine_size", "context",
-  "max_size", "group_size", "paste", "grow", "feather", "compare", "temporal_blend",
-];
+const removedWidgets = new Set(["compare", "motion_inbetweens"]);
+const cropWidgets = ["refine_size", "context", "max_size", "group_size", "paste", "grow", "feather"];
+
+function restoreWidgets(data, widgets) {
+  const values = data.widgets_values;
+  const named = { ...data.widgets_values_named };
+  for (const name of removedWidgets) delete named[name];
+  if (data.widgets_values_named) data.widgets_values_named = named;
+  if (data.outputs?.[1]?.name === "original_clips" || !Array.isArray(values) || !values.length) return;
+
+  const denoiseFirst = typeof values[0] === "number" || (values[0] == null && typeof values[1] === "string");
+  // In the prompt-first layout compare and the experimental motion control both followed temporal_blend.
+  const order = denoiseFirst
+    ? ["denoise", "prompt", "seed", "control_after_generate", ...cropWidgets, "compare", "temporal_blend"]
+    : ["prompt", "seed", "control_after_generate", "denoise", ...cropWidgets, "temporal_blend"];
+  const controlIndex = order.indexOf("control_after_generate");
+  if (typeof values[controlIndex] !== "string") order.splice(controlIndex, 1);
+  const byName = Object.fromEntries(order.slice(0, values.length).map((name, i) => [name, values[i]]));
+  Object.assign(byName, named);
+  data.widgets_values = widgets.filter(w => w.serialize !== false).map(w => byName[w.name] ?? w.value);
+}
 
 app.registerExtension({
   name: "Arbor.RegionRedraw",
@@ -18,40 +34,18 @@ app.registerExtension({
     };
     const configure = nodeType.prototype.configure;
     nodeType.prototype.configure = function (data, ...args) {
-      const removedName = "motion_inbetweens";
-      const removedInput = data.inputs?.find(input => input.name === removedName);
-      if (removedInput) {
-        const link = this.graph?.getLink(removedInput.link);
-        if (link && link.target_id === this.id) this.graph.removeLink(link.id);
-        data = { ...data, inputs: data.inputs.filter(input => input !== removedInput) };
+      data = { ...data };
+      if (data.inputs) {
+        data.inputs = data.inputs.filter(input => {
+          if (!removedWidgets.has(input.name)) return true;
+          const link = input.link == null ? null : this.graph?.getLink(input.link);
+          if (link && link.target_id === this.id) this.graph.removeLink(link.id);
+          return false;
+        });
       }
-      if (data.widgets_values_named && Object.hasOwn(data.widgets_values_named, removedName)) {
-        const named = { ...data.widgets_values_named };
-        delete named[removedName];
-        data = { ...data, widgets_values_named: named };
-      }
-      const values = data.widgets_values;
-      const widgets = this.widgets.filter(w => w.serialize !== false);
-      let names;
-      if (Array.isArray(values) && typeof values[0] === "number" && typeof values[1] === "string") {
-        names = typeof values[3] === "string"
-          ? legacyWidgetNames
-          : legacyWidgetNames.filter(name => name !== "control_after_generate");
-      } else if (Array.isArray(values) && (typeof values[0] === "string" || values[0] === null)) {
-        const previous = widgets.map(w => w.name)
-          .filter(name => name !== "control_after_generate" || typeof values[2] === "string");
-        // The experimental version saved one extra integer immediately before compare.
-        if (values.length === previous.length + 1) {
-          previous.splice(previous.indexOf("compare"), 0, removedName);
-        }
-        if (values.length === previous.length) names = previous;
-      }
-      if (names) {
-        const byName = Object.fromEntries(values.slice(0, names.length).map((value, i) => [names[i], value]));
-        Object.assign(byName, data.widgets_values_named);
-        const ordered = widgets.map(w => byName[w.name] ?? w.value);
-        data = { ...data, widgets_values: ordered };
-      }
+      // ComfyUI restores outputs by index. The old comparison wire stays on slot 1 as
+      // original_clips, report stays on 2, and the new schema supplies refined_clips on 3.
+      restoreWidgets(data, this.widgets);
       return configure.call(this, data, ...args);
     };
   },

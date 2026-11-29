@@ -167,9 +167,11 @@ node("Arbor_H3RegionRedraw", en=dict(
             "paste": "`mask` follows the selection on each source frame. With zero mask growth, feathering stays inside the selection and an empty frame gets no repair. `bbox` uses a steady rectangle around the region.",
             "grow": "Mask expansion as a fraction of the region size. The default is 0.12. Set to 0 to use the original mask boundary.",
             "feather": "Softness of the pasted edge, as a share of the region's size. The default is 0.03.",
-            "temporal_blend": "Maximum number of tracked frames above max_size to use for a transition at a size crossing. The default is 8. Set to 0 to stop the repair at the size limit. Applies to ordinary and subject masks.",
-            "compare": "Off by default. Enable to output a before-and-after clip for each crop. Enabling comparison uses additional time and memory. When off, nodes connected to the comparison output are skipped."},
-    outputs=["The video with the regions redrawn.", "With `compare` enabled, each clip shows a crop before and after the paste. Clips are ordered by their source start frame, listed in the report. Use the source frame rate for playback.", "One line per region: number, frames, position, size and what was done. Then one line per crop, in the order of the clips."],
+            "temporal_blend": "Maximum number of tracked frames above max_size to use for a transition at a size crossing. The default is 8. Set to 0 to stop the repair at the size limit. Applies to ordinary and subject masks."},
+    outputs=["The video with the regions redrawn and pasted back at the source resolution.",
+             "One source clip per crop at the sampling size, in report order. Cached in CPU memory on the first run.",
+             "One line per region with its number, frames, position, size and repair status, followed by the crops in playback order.",
+             "The matching crops straight from the H3 VAE decoder, before alignment, color correction or feathering. Connect after a run to read the cached frames."],
     doc="""## What it is for
 A face a few dozen pixels wide is more than the model can draw at 2K. More tiles, more steps or a sharper guide don't change that: it still has the same pixels. This node gives each masked region a canvas of its own.
 
@@ -227,7 +229,17 @@ Connect KSamplerSelect and Manual Sigmas as you would on a custom sampler.
 ## How long it takes
 A 768p shot of 243 frames with 22 crops and two steps took 268 s at `refine_size` 448, including 116 s for the VAE and 107 s for sampling. The VAE uses 256 px tiles that overlap by at least 64 px. Two tiles across cover up to 448 px, three up to 640, and four up to 832. At 512 the same shot took 425 s with similar face quality. Connected regions are identified on the CPU. Cropping, feathering, alignment and blending use the GPU in batches and can fall back to the CPU.
 
-The output IMAGE keeps the input dimensions and dtype. A float32 RGB frame takes 12 bytes per pixel. The node requests reusable memory from ComfyUI and copies the original frames in batches at the first paste. Both input and output need to fit. Comparison clips use additional RAM.
+The main IMAGE output keeps the input dimensions and dtype. A float32 RGB frame takes 12 bytes per pixel. The node requests reusable memory from ComfyUI and copies the original frames in batches at the first paste. Both input and output need to fit.
+
+To compare a repair, connect `original_clips` and `refined_clips` to separate previews at the source frame rate. Each pair shows the same frames and crop. Pairs are ordered by source start frame as listed in the report. The refined clip shows the raw decode before alignment, color correction and feathering. Where two sampling windows overlap, it uses the raw frame from the window that commits that frame to the video.
+
+The first run keeps the original and decoded crops together in CPU memory, even when only the finished video is connected. On ComfyUI versions with cache-provider support, the active Region Redraw node keeps its latest crop result independently of the finished video. Connect either crop output and queue again to read the same frames after ComfyUI has evicted the full redraw result. The crop cache holds references to the existing tensors. It makes no extra copy of the full video. Changing an input such as the seed requests a new generation. Restarting ComfyUI or clearing its memory releases the saved crops. Older ComfyUI versions rely on their native cache, and disabling caching disables reuse.
+
+Each output stores RGB pixels as float16. Together the two clips use `width × height × frames × 12` bytes per crop. For example, a pair of 24-frame crops at 768 × 768 occupies 162 MiB of RAM. Add the sizes of all crops for a multi-region repair.
+
+When an older canvas is opened, its comparison wire now carries the original crops. Connect `refined_clips` to view the matching generated frames.
+
+ComfyUI's Create Video and ordinary 8-bit previews accept these crops directly. For a VideoHelperSuite format that scales inputs to 16 bits, such as FFV1, convert the crops to float32 first to avoid float16 overflow.
 
 For multiple masks, the node stores only the nonempty rectangle of each labelled frame. In bbox mode it keeps just the region geometry. The subject-protection mask and individual alignment masks use one bit per pixel, with row padding. Feather weights keep their original 8-bit values and are compressed losslessly in RAM until needed. Overlapping subjects keep their separate reference assignments and paste order.
 
@@ -276,9 +288,11 @@ What is redrawn is drawn anew, not recovered. It can change between seeds.
             "paste": ("贴回方式", "`mask` 逐帧跟随选区。外扩为 0 时，羽化和回贴都限于当帧选区，空蒙版帧保留原画面。`bbox` 使用包住该区域的稳定矩形。"),
             "grow": ("外扩", "按区域尺寸的比例扩张蒙版，默认 0.12。设为 0 时使用原蒙版范围。"),
             "feather": ("羽化", "贴回边缘的柔和程度，按区域尺寸的比例计算，默认 0.03。"),
-            "temporal_blend": ("时间过渡帧数", "普通蒙版或主体蒙版跨越最大尺寸时，最多借用多少个仍有检测的超限帧逐渐改变重绘强度。默认 8 帧，设为 0 时在尺寸界限处直接停止或恢复修复。"),
-            "compare": ("对比片段", "默认关闭，接在对比输出上的节点会跳过执行。开启后为每个裁切框输出一段重画前后的对比片段，会增加耗时和内存占用。")},
-    outputs=[("图像", "局部重绘后的视频。"), ("对比片段", "开启后，每段显示一个裁切框回贴前后的画面。片段按原视频起始帧排序，对应帧号见报告，播放时使用原片帧率。"), ("报告", "每块区域一行：编号、帧范围、位置、尺寸和处理结果；之后每个裁切框一行，顺序和片段一致。")],
+            "temporal_blend": ("时间过渡帧数", "普通蒙版或主体蒙版跨越最大尺寸时，最多借用多少个仍有检测的超限帧逐渐改变重绘强度。默认 8 帧，设为 0 时在尺寸界限处直接停止或恢复修复。")},
+    outputs=[("图像", "原分辨率的完整视频，已贴回修复区域。"),
+             ("原片段", "从原视频裁出并放大到采样尺寸的画面。每个裁切框一段，顺序与报告一致，首次运行即缓存在 CPU 内存中。"),
+             ("报告", "每块区域一行，列出编号、帧范围、位置、尺寸和处理结果，之后按片段的播放顺序列出各裁切框。"),
+             ("精修片段", "与原片段一一对应的 H3 VAE 解码画面，取自对齐、校色和羽化之前。运行后再接线可以直接读取缓存帧。")],
     doc="""## 用途
 几十像素宽的脸，模型在 2K 画面里画不出来。多分块、加步数、锐化引导都改变不了这一点：它占的像素还是那么多。这个节点让蒙版里的每块区域都有自己的画布。
 
@@ -336,7 +350,17 @@ KSamplerSelect 和 Manual Sigmas 的接法与自定义采样器相同。
 ## 耗时
 在一段 768p、243 帧、有 22 个裁切框的样片上，精修尺寸设为 448 时，两步采样共耗时 268 秒，其中 VAE 用了 116 秒，采样用了 107 秒。VAE 按 256 像素分块处理，相邻块至少重叠 64 像素。横向两块可覆盖 448 像素，三块可覆盖 640 像素，四块可覆盖 832 像素。精修尺寸设为 512 时，同一段片子耗时 425 秒，人脸效果相近。连通区域在 CPU 上识别。裁切、羽化、对齐和回贴在 GPU 上分批完成，显存不足时可回退到 CPU。
 
-输出 IMAGE 保留输入的尺寸和数据类型。float32 的 RGB 帧每像素占 12 字节。节点在首次回贴时分批复制原片，大尺寸 CPU 输出会先请求 ComfyUI 回收可用缓存。内存需要同时容纳输入和输出，打开对比片段还会额外占用内存。
+主图像输出保留输入的尺寸和数据类型。float32 的 RGB 帧每像素占 12 字节。节点在首次回贴时分批复制原片，大尺寸 CPU 输出会先请求 ComfyUI 回收可用缓存。内存需要同时容纳输入和输出。
+
+要对比修复效果，可以给“原片段”和“精修片段”各接一个预览，使用原片帧率播放。每对片段使用相同的裁切框和帧范围，按原视频起始帧排序，对应帧号见报告。“精修片段”保留模型刚解码的画面，此时尚未对齐、校色或羽化。长片分窗采样时，重叠帧取实际负责回贴该帧的窗口所生成的原始画面。
+
+首次运行即使只接成片，节点也会把原片段和解码后的精修片段保存在 CPU 内存中。在支持缓存扩展的 ComfyUI 版本上，当前局部重绘节点会单独保留最近一次生成的裁片。即使 ComfyUI 因内存压力回收了整片的重绘结果，之后接任一局部端口并执行工作流，仍可直接取回同一次生成的画面。裁片缓存复用已有张量，无需再复制整片。改变种子等输入会请求新的生成，重启 ComfyUI 或清理内存会释放裁片。旧版 ComfyUI 依赖原生缓存；关闭缓存后，每次执行都需要重新计算。
+
+两路均使用半精度（float16）保存 RGB 像素，每对片段合计占用 `裁片宽 × 裁片高 × 帧数 × 12` 字节。以 768 × 768、24 帧为例，一对片段占 162 MiB 内存。修复多个区域时，将各对片段的大小相加。
+
+打开旧工作流时，原有的对比接线会输出“原片段”，新接“精修片段”即可查看对应的生成结果。
+
+ComfyUI 原生“创建视频”和普通 8 位预览可以直接连接。用 VideoHelperSuite 的 FFV1 等格式将输入缩放到 16 位时，先把片段转为 float32，可避免半精度溢出。
 
 使用多个蒙版时，每帧的区域标签仅保存非空矩形。使用 bbox 回贴时只保留区域的位置和尺寸。主体保护蒙版和各区域的对齐蒙版每像素使用 1 位，每行末尾按字节补齐。羽化权重保留原有的 8 位数值，在内存中无损压缩，用到时按帧解开。主体重叠时，各自使用原先分配的参考图，按原顺序回贴。
 
