@@ -778,6 +778,35 @@ class SliderView {
   }
 }
 
+function placeLabelsBeforePreview(node) {
+  // The group socket exists on frontends that put growing image inputs in the widget grid.
+  if (!node.inputs.some(input => input.name === "images" && input.type === "COMFY_AUTOGROW_V3")) return;
+  const labels = node.inputs.find(input => input.name === "labels");
+  if (!labels) return;
+
+  // A converted widget is drawn as a socket row. Its slot index gives the image rows
+  // a place before labels and the DOM preview, without moving any connected slots.
+  node.addCustomWidget({
+    name: labels.name, label: labels.localized_name, type: "converted-widget",
+    serialize: false, options: { serialize: false },
+  });
+  const settings = app.ui.settings;
+  const sync = () => {
+    const slot = node.inputs.find(input => input.name === "labels");
+    if (!slot) return;
+    if (settings.getSettingValue("Comfy.VueNodes.Enabled")) slot.widget = { name: slot.name };
+    else delete slot.widget;
+  };
+  sync();
+  settings.addEventListener("Comfy.VueNodes.Enabled.change", sync);
+  chain(node, "onRemoved", () => settings.removeEventListener("Comfy.VueNodes.Enabled.change", sync));
+  chain(node, "onSerialize", data => {
+    // Other renderers reopen labels as the ordinary socket defined by the backend.
+    const saved = data.inputs?.find(input => input.name === "labels");
+    if (saved) delete saved.widget;
+  });
+}
+
 app.registerExtension({
   name: "Arbor.ImageSlider",
   async beforeRegisterNodeDef(nodeType, nodeData) {
@@ -790,6 +819,7 @@ app.registerExtension({
       const off = onLocaleChange(() => view.render());
       chain(this, "onRemoved", () => { off(); view.destroy(); });
       this.__arborSlider = view;
+      placeLabelsBeforePreview(this);
       this.addDOMWidget("arbor_slider", "arbor-slider", view.root, {
         serialize: false,
         hideOnZoom: false,
