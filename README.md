@@ -3,7 +3,7 @@
 Grasshopper-style **data trees**, a data **Panel**, **multi-image compare** and **XY grids** for ComfyUI.
 Built on the v3 node schema; the custom widgets work in both the classic canvas and Nodes 2.0 (Vue).
 
-![Arbor's nodes on one ComfyUI canvas: Load Media, Tree Branch, Panel, Split Grid and the Compare Viewer, with real outputs from the arbor_h3_mannequin_storyboard template](docs/overview.jpg)
+![Load Media, Tree Branch, Panel, Split Grid and the Compare Viewer on a ComfyUI canvas](docs/overview.jpg)
 
 > Inspired by Grasshopper. Not affiliated with Robert McNeel & Associates.
 
@@ -25,7 +25,6 @@ Panel (prompts) ────y──┘                ├─ y ──► CLIP Te
 per combination — plus the **shape** of the runs. **Image Grid** takes the decoded images and that shape and
 draws the sheet as rows × columns, already labelled: the shape names every row after its x value and holds
 the y values as columns.
-Open *Templates → ComfyUI-Arbor → arbor_qwen_lora_sweep* for an XY plot of LoRA strength × subject.
 
 ### Trees and plain data
 
@@ -132,7 +131,7 @@ Outputs *files* and *names* as data trees (one branch per group — take a group
 in, named after the folder; branches become subfolders (or filename parts) on the way out — `prefix/0-1/000.png`,
 or `prefix/0 · Arrival/…` for a named branch — with optional names per file. Pictures are saved as PNG, videos
 as MP4, audio as FLAC, text as TXT. Saved trees load back with their names; `output/…` paths read from
-ComfyUI's output folder, `arbor:…` from Arbor's sample media (what the templates use). Both path boxes have a
+ComfyUI's output folder, `arbor:…` from Arbor's sample media. Both path boxes have a
 folder icon (system dialog); Save by Path also takes absolute paths — outside the output folder only while
 ComfyUI listens on this computer alone (or with `ARBOR_SAVE_ANYWHERE=1`).
 
@@ -154,38 +153,7 @@ All of it is generated from `tools/node_info.py` + `tools/node_info_tree.py`:
 python_embeded\python.exe tools\build_locales.py <path-to-ComfyUI>
 ```
 
-writes `locales/<lang>/nodeDefs.json` and `web/docs/<node>/<lang>.md`; the offline tests fail when a node,
-input or output is undocumented.
-
-## Example workflows
-
-*Templates → ComfyUI-Arbor*. Each one has a note explaining what the nodes are doing. Times are for a 16 GB card.
-The templates that start from pictures use the sample media in `example_media/` (keyframes in `arbor:storyboard`,
-characters and places in `arbor:characters` / `arbor:locations`,
-references in `arbor:references`; made with MOSS-Image SFT at 2 MP, cfg 3, 50 steps, so the edits do not start
-from Qwen's own output),
-so they run straight after installing; swap in your own with Load Media's **Add…**.
-
-**Trees of pictures, video and sound** — where branches pay off:
-
-| Workflow | Shows | Run |
-|---|---|---|
-| `arbor_qwen_edit_by_scene` | Picture × picture × instruction: **Load Media** gives the shots per scene (*image 1*) and two references, a cat and an umbrella (*image 2*); a **Panel** gives each reference its instruction. Two **Cross References** pair every shot with every reference and with that reference's instruction, **XY Lists** in *zip* mode feeds image 1, image 2 and the instruction to the edit model side by side, **Construct Tree** + **Merge** put each original in front of its edits — columns labelled by **Collect** from the references' names. | 12 edits, 90 s |
-| `arbor_qwen_camera_angles` | Characters turned round in 45° steps by prompt: **Load Media** gives two characters (one named group each), a **Panel** gives the instructions for 45°, 90°, 135° and 180°. **Prompt Template** adds *keep the same subject*, **Cross Reference** pairs every character with every angle, two **Tree to Data** feed Qwen Image 2.1 Turbo edit; **Construct Tree** + **Merge** put each original in front of its angles. One **Labels** panel names the **Image Grid** columns, the files of **Save by Path** and the slides of the **Compare Viewer** (*Mei · 90°*), whose branch chip shows one character at a time. | 8 edits, 1 min |
-| `arbor_h3_mannequin_storyboard` | Block the scene first, cast it after: **MOSS-Image SFT** draws a 3 × 2 storyboard sheet with two plain mannequins — a **red** one and a **blue** one — on a grey rooftop set, and **Split Grid** cuts the six panels. One **Load Media** holds the cast and the set (`# Mei`, `# Kai`, `# Place`), three **Tree Branch** nodes take them out by name. **Prompt Template** (*zip*) writes a structured OmniRef prompt per panel whose subject definitions carry the colour mapping — *red = Mei, blue = Kai* — and **FastH3 OmniRef** gets the panel as a blocking reference with Mei, Kai and the rooftop; a **Length** panel gives every shot its own number of frames, all six rendered in one run. **Construct Tree** gives the clips the panels' shape: **Video Grid** plays the sheet moving, **Save by Path** names the shots, **Concatenate Video** joins the film, the **Compare Viewer** wipes each panel against its clip. | 1 sheet + 6 clips of 4.5–7.3 s at 0.98 MP, 22 min |
-| `arbor_h3_orbit` | Every character in every place, the camera orbiting 360°: one **Load Media** with a group per character and one for the places; **Tree Branch** takes *Mei, Kai* and *Places* out by name, **Cross Reference** pairs every character with every place (`{0} Mei` × 3, `{1} Kai` × 3) and a **Panel** shows the pairs as thumbnails. **Prompt Template** (*zip*) writes one prompt per clip — a branch per character (`{name}`), the shorter list of place sounds repeating — and a **Panel** types the clip length straight into the H3 node. **Construct Tree** files the clips back into Mei / Kai: **Video Grid** plays characters × places, the **Compare Viewer**'s branch chip shows one character at a time, every place in sync. | 6 clips of 6.6 s at 0.98 MP, 18 min |
-| `arbor_qwen_character_sheet` | Three uneven levels — character → outfit → pose (Mira 3 outfits, Theo 2). **List Item** splits description from outfits per branch, **Cross Reference** nests the poses and hands every outfit its character's description, **Expression** pairs them branch by branch (Grasshopper's matching), **Reshape Tree** *shift paths −1* folds outfits back into one row per character. | 15 images, 65 s |
-
-**Grids and sweeps:**
-
-| Workflow | Shows | Run |
-|---|---|---|
-| `arbor_qwen_lora_sweep` | **XY Lists** drives LoRA strength (from **Number Sequence**) against subjects (expanded by **Prompt Template** in zip mode); the seed is a **Number Slider**. | 9 images, 35 s |
-
-Models used:
-- **Qwen Image 2.1 Turbo** (`arbor_qwen_*`): `qwen_image_2.1_turbo_int8_convrot.safetensors` (diffusion_models), `qwen3vl_8b_int8_convrot.safetensors` (text_encoders), `texture_fix_vae_for_qwen_image_2.1_bf16.safetensors` for generating and `qwen_image_2.1_vae_bf16.safetensors` for editing (vae); text to image uses 8 steps, editing 6. The sweep uses the LoRA `Qwen-2.1\mj_aesthetic_qwen21_turbo_v2_632_r32.safetensors` — swap in any LoRA you have. Editing works best with concrete, local instructions (add, remove or recolor something).
-- **MOSS-Image SFT** (the storyboard sheet of `arbor_h3_mannequin_storyboard`): `moss_image_sft_int8_convrot.safetensors` (diffusion_models), `qwen3.5_9b_w4a8_gptq.safetensors` (text_encoders, type *moss_image*), `flux2-vae.safetensors` (vae); 50 steps, cfg 3, euler. It draws clean storyboard grids when the prompt asks for the panels, the rows and columns and *thin white gutters, no text*.
-- **FastH3 OmniRef** (`arbor_h3_*`): `fasth3_omniref_8step_pruned_int8_convrot.safetensors` (diffusion_models, from FastVideo/FastH3-OmniRef-Comfy; 8 steps, keep *Model Sparse Attention* on vsa and *SigmaShift* at 12 / 3), `qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors` (text_encoders, type *minimax*), `minimax_h3_video_vae_int8_convrot.safetensors` and `minimax_h3_audio_vae_fp32.safetensors` (vae). The templates render at 0.98 MP (1344 × 768).
+writes `locales/<lang>/nodeDefs.json` and `web/docs/<node>/<lang>.md`.
 
 ## Install
 
@@ -194,9 +162,3 @@ Clone into `ComfyUI/custom_nodes/` and restart. No extra dependencies. Tested on
 ## License
 
 MIT — see `LICENSE`.
-
-## Tests
-
-```
-python_embeded\python.exe tests\test_offline.py <path-to-ComfyUI>
-```
