@@ -1341,10 +1341,337 @@ def test_sampling():
     print("sampling: OK  (guides = core chain, tiles exact on a pixel-wise model, auto grid)")
 
 
+def test_region_memory():
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from comfy import memory_management, model_management as mm
+
+    region = nodes_region
+    frames = torch.rand(7, 64, 80, 3).transpose(1, 2)
+    source = frames.clone()
+    mask = torch.zeros(7, 40, 32)
+    mask[:, 10:20, 8:18] = 1
+    protected = torch.zeros(7, 20, 16, dtype=torch.bool)
+    protected[:, 5:10, 4:6] = True
+    expected_labels, _ = region.split_regions(mask.bool() & ~region.sized(protected, mask.shape[1:]), 80, 64)
+    clip = SimpleNamespace(tokenize=lambda p: p, encode_from_tokens_scheduled=lambda p: [p])
+    events = []
+    def redraw(model, vae, clips, sampler, sigmas, progress, *, stream):
+        events.append("sample")
+        return [torch.where(c.area[..., None], 1 - c.pixels, c.pixels) for c in clips]
+
+    allocate = region.output_frames
+    def allocate_after_sampling(images):
+        events.append("output")
+        return allocate(images)
+    with patch.object(region, "redraw_batch", redraw), patch.object(region, "output_frames", allocate_after_sampling):
+        result = region.H3RegionRedraw.execute(None, None, clip, frames, None, torch.tensor([1., 0.]),
+                                               1., "p", 0, 448, 2., 128, 0, "mask", 0., 0., compare=True,
+                                               subject_masks={"subject_mask_1": mask})
+    out, compares, report = result.result
+    assert events == ["sample", "output"]
+    assert "redrawn at 448 x 448" in report and len(compares) == 1
+    assert out.shape == frames.shape and out.dtype == frames.dtype
+    assert torch.equal(frames, source) and torch.equal(out[:, :8].cpu(), source[:, :8])
+    assert not torch.equal(out[:, 24:32, 20:28].cpu(), source[:, 24:32, 20:28])
+
+    # Emulate the Windows CPU allocator failure on the first request. No real memory exhaustion required.
+    empty = torch.empty
+    requests = []
+    def limited(*args, **kw):
+        requests.append(kw["dtype"])
+        if len(requests) == 1:
+            raise RuntimeError("DefaultCPUAllocator: not enough memory")
+        return empty(*args, **kw)
+    with patch.object(torch, "empty", limited), patch.object(mm, "intermediate_dtype", return_value=torch.float16):
+        restored = region.output_frames(frames)
+    assert requests == [torch.float32, torch.float32] and torch.equal(restored.cpu(), source)
+
+    # Exercise the reported allocation size without committing 13.57 GiB on the test machine.
+    large = empty((294, 2688, 1536, 3), device="meta", dtype=torch.float32)
+    with patch.object(mm, "intermediate_device", return_value=torch.device("cpu")), \
+            patch.object(mm, "intermediate_dtype", return_value=torch.float32), \
+            patch.object(mm, "get_free_memory", return_value=10 * 1024 ** 3), \
+            patch.object(mm, "ensure_pin_budget", create=True) as pins, \
+            patch.object(memory_management, "extra_ram_release", create=True) as release, \
+            patch.object(torch, "empty", side_effect=lambda shape, dtype, device: empty(shape, dtype=dtype, device="meta")):
+        full = region.output_frames(large)
+    pins.assert_called_once_with(large.nbytes)
+    release.assert_called_once_with(large.nbytes + getattr(memory_management, "RAM_CACHE_HEADROOM", 0))
+    assert full.dtype == large.dtype and full.nbytes == large.nbytes
+
+    with patch.object(region, "AT_ONCE", 4096):
+        assert torch.equal(region.split_regions(mask, 80, 64, exclude=protected)[0], expected_labels)
+        box = (0.5, 0.5, 63., 63.)
+        pos = {f: box for f in range(7)}
+        assert list(region.crop_stretches(list(pos), pos, (16, 16), (80, 64))) == [(i, i + 1) for i in range(7)]
+        raw = region.Run({f: (16., 20., 36., 40.) for f in pos if f != 3},
+                         {f: [1] for f in pos if f != 3}, labels=mask.byte())
+        weights = region.paste_mask([raw], list(pos), pos, 80, 64, quantized=True)
+    # Different convolution batch sizes may round one 8-bit weight differently.
+    whole = region.paste_mask([raw], list(pos), pos, 80, 64)
+    error = (weights.float() - (whole * 255).round()).abs().max()
+    assert float(error) <= 1, error
+    print("region memory: OK (delayed output, CPU allocation fallback, mask and crop batches)")
+
+
+def test_region_multiple_masks():
+    r = nodes_region
+    n, h, w = 8, 123, 201
+    a = torch.zeros(n, 61, 101)
+    b = torch.zeros(n, 37, 59)
+    a[:, 7:23, 8:28] = 1
+    b[:, 7:15, 12:21] = 1
+    a[3, 9:14, 11:16] = 0.5
+    b[2] = 0
+    union = (a > 0.5) | r.sized(b > 0.5, a.shape[1:])
+    shared = r.sized(union, (h, w)).float()
+    shared[:, 65:81, 88:100] = 1
+    shared[:, 65:81, 110:122] = 1
+    runs, keep, text = r.select_regions({2: b, 1: a}, shared, h, w, [0], 128)
+    assert torch.equal(keep[:], union) and keep.data.nbytes == n * 61 * 13
+    assert len(runs) == 4 and [run.subject for run in runs] == [1, 2, 0, 0]
+    dense_runs = []
+    for idx, mask in [(1, a), (2, b), (0, shared.bool() & ~r.sized(union, (h, w)))]:
+        labels, pieces = r.split_regions(mask, h, w, subject=bool(idx))
+        for run in r.link_regions(pieces, [0]):
+            run.subject, run.labels = idx, labels
+            dense_runs.append(run)
+    assert text == r.report(dense_runs, 128)
+    for run, dense in zip(runs, dense_runs):
+        assert run.boxes == dense.boxes and run.parts == dense.parts
+        rows, cols = map(torch.arange, dense.labels.shape[1:])
+        for f in dense.parts:
+            assert torch.equal(run.labels.sample(f, rows, cols), dense.labels[f])
+    bbox_runs, _, bbox_text = r.select_regions({1: a, 2: b}, shared, h, w, [0], 128, "bbox")
+    assert bbox_text == text and all(run.labels is None for run in bbox_runs)
+    groups = r.group_runs(runs, 512, 128, 2.0, r.smallest(h, w))
+    group = next(g for g in groups if len(g) == 2)
+    crop = r.plan_crops([group], h, w, 128, 2.0)[0]
+    images = torch.rand(n, h, w, 3)
+    job = r.cut(images, crop, 1, 5, "mask", .35, .12, keep)
+    for packed, dense in zip(job.parts, dense_runs[-2:]):
+        weights = r.paste_mask([dense], crop.frames, crop.pos, h, w, grow=.35, feather=.12, keep=union, quantized=True)
+        assert torch.equal(packed[:], r.on_canvas(weights[1:6], crop.shape))
+    combined = r.paste_mask(dense_runs[-2:], crop.frames, crop.pos, h, w, grow=.35, feather=.12, keep=union, quantized=True)
+    assert torch.equal(crop.weights[:], combined)
+
+    # Feather values are 8-bit, not binary. Exercise raw, compressed and shared repeated frames.
+    payload = torch.randint(0, 256, (3, 19, 37), dtype=torch.uint8, generator=torch.Generator().manual_seed(391))
+    payload[1:] = 73
+    stored = r.BlendWeights(payload.shape)
+    stored.append(payload)
+    assert len(stored.frames[0]) == payload[0].numel() and stored.frames[1] is stored.frames[2]
+    assert torch.equal(stored[:], payload) and torch.equal(stored[1:2], payload[1:2])
+
+    # Zero blend weights preserve every source bit, including HDR values and signed zero inside the crop.
+    old = torch.tensor([-0., -1., 1.125], dtype=torch.float64).expand(1, 4, 4, 3).clone()
+    blended = r._blend(old, torch.ones_like(old), torch.zeros(1, 4, 4), torch.zeros(3),
+                       (0, 0, 4, 4), (0, 0, 4, 4))
+    assert torch.equal(old.view(torch.int64), blended.cpu().view(torch.int64))
+    # More than 255 disconnected pieces used to collide in the last 8-bit label.
+    crowded = torch.zeros(2, 136, 128)
+    crowded[0, 2, 2] = 1
+    crowded[1, 2::8, 2::8] = 1
+    for mode in ("dense", "cropped"):
+        labels, pieces = r.split_regions(crowded, 136 * 16, 128 * 16, label_mode=mode)
+        values = labels[1] if mode == "dense" else labels.sample(1, torch.arange(136), torch.arange(128))
+        assert len(pieces[1]) == 272 and values[2::8, 2::8].unique().numel() == 272
+    print("multiple masks: OK (overlaps, mixed sizes, packed alignment, bbox, exact zero-weight pixels)")
+
+
+def test_region_temporal_blend():
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    r = nodes_region
+    n, h, w = 36, 64, 96
+    images = torch.full((n, h, w, 3), 0.25)
+    masks = torch.zeros(n, h, w)
+    masks[6:30, 20:36, 24:40] = 1
+    clip = SimpleNamespace(tokenize=lambda p: p, encode_from_tokens_scheduled=lambda p: [p])
+
+    def draw(clips):
+        return [c.pixels + c.area[..., None].to(c.pixels) * 0.4 for c in clips]
+
+    def redraw(model, vae, clips, sampler, sigmas, progress, *, stream):
+        return draw(clips)
+
+    def render(**options):
+        with patch.object(r, "redraw_batch", redraw):
+            out = r.H3RegionRedraw.execute(None, None, clip, images, None, torch.tensor([1., 0.]),
+                                           1., "p", 0, 96, 2., 128, 0, "mask", 0., 0., masks=masks, **options)
+        return out.result[0].cpu()
+
+    # The detector starts and stops inside one take. A small face is eligible at full strength.
+    gradual = render(temporal_blend=8)
+    plain = render(temporal_blend=0)
+    assert torch.equal(gradual, plain) and torch.equal(gradual, render())
+    delta = gradual[:, 28, 32, 0] - images[:, 28, 32, 0]
+    assert float(delta[6:30].min()) > 0.38
+    assert torch.equal(gradual[:6], images[:6]) and torch.equal(gradual[30:], images[30:])
+    assert torch.equal(gradual[:, :, :12], images[:, :, :12])
+
+    def composite(groups, source, mode):
+        crops = r.plan_crops(groups, *source.shape[1:3], 96)
+        out, _ = r.refine(source, crops, draw, mode, grow=0., feather=0., copy_output=True)
+        return out.cpu()
+
+    # In a shared crop, turning one face on and off must not dim the other face already on screen.
+    masks[:, 20:36, 52:68] = 1
+    runs, _, _ = r.select_regions({}, masks, h, w, [0], 128, temporal_blend=8)
+    assert len(runs) == 2
+    for mode in ("mask", "bbox"):
+        together = composite([runs], images, mode)
+        apart = composite([[run] for run in runs], images, mode)
+        assert float(together[:, 28, 60, 0].min()) > 0.64
+        entrance = together[:, 28, 32, 0]
+        assert torch.allclose(entrance, apart[:, 28, 32, 0], atol=0.01)
+        assert torch.equal(entrance[:6], images[:6, 28, 32, 0])
+        assert torch.equal(entrance[30:], images[30:, 28, 32, 0])
+        assert float(entrance[6:30].min()) > 0.64
+
+    # When two faces share a crop, the first face crossing the size limit must neither
+    # dim the second face nor leak a bbox feather into frames past its own cutoff.
+    pair = torch.zeros_like(masks)
+    pair[:18, 16:32, 18:34] = 1
+    pair[18:, 12:36, 14:38] = 1
+    pair[:, 18:32, 60:74] = 1
+    for transition in (0, 8):
+        kept, _, _ = r.select_regions({}, pair, h, w, [0], 16, temporal_blend=transition)
+        assert len(kept) == 2
+        for mode in ("mask", "bbox"):
+            together = composite([kept], images, mode)
+            assert float(together[:, 24, 67, 0].min()) > 0.64
+            assert float(together[:18, 24, 26, 0].min()) > 0.64
+            assert torch.equal(together[18 + transition:, 24, 26], images[18 + transition:, 24, 26])
+
+    # The same face grows from 96 to 224 pixels without a cut. A close-up eventually uses the original pixels.
+    radii = [6] * 12 + list(range(7, 15)) + [14] * 16
+    zoom = torch.zeros(n, 32, 32)
+    for f, radius in enumerate(radii):
+        zoom[f, 16 - radius:16 + radius, 16 - radius:16 + radius] = 1
+    ordinary, _, _ = r.select_regions({}, zoom, 256, 256, [0], 128, temporal_blend=8)
+    subjects, _, notes = r.select_regions({2: zoom}, zoom, 256, 256, [0], 128, temporal_blend=8)
+    strict, _, _ = r.select_regions({}, zoom, 256, 256, [0], 128, temporal_blend=0)
+    assert len(ordinary) == len(subjects) == len(strict) == 1
+    assert strict[0].last == 13 and ordinary[0].last == subjects[0].last == 21
+    assert subjects[0].subject == 2 and subjects[0].blend == ordinary[0].blend
+    assert "subject 2:" in notes and "redraw size-selected sections" in notes and "region 1:" not in notes
+    source = torch.full((n, 256, 256, 3), 0.25)
+    for mode in ("mask", "bbox"):
+        close_up = composite([ordinary], source, mode)[:, 128, 128, 0]
+        assert float(close_up[:14].min()) > 0.64
+        assert float(close_up[13]) > float(close_up[14]) > float(close_up[18]) > float(close_up[21]) > 0.25
+        assert torch.equal(close_up[22:], source[22:, 128, 128, 0])
+        hard = composite([strict], source, mode)[:, 128, 128, 0]
+        assert float(hard[13]) > 0.64 and torch.equal(hard[14:], source[14:, 128, 128, 0])
+        assert float(close_up.diff().abs().max()) < 0.2
+        replacement = composite([subjects], source, mode)[:, 128, 128, 0]
+        assert torch.equal(replacement, close_up)
+
+    # A genuine shot cut splits tracking. Neither side needs to fade to untreated footage at the cut.
+    masks[:] = 0
+    masks[:, 20:36, 24:40] = 1
+    shots, _, _ = r.select_regions({}, masks, h, w, [0, 18], 128, temporal_blend=8)
+    assert len(shots) == 2
+    both_shots = composite([[run] for run in shots], images, "mask")
+    assert float(both_shots[:, 28, 32, 0].min()) > 0.64
+
+    # A face can disappear behind an object and return without starting a new track.
+    masks[13:23] = 0
+    hidden, _, _ = r.select_regions({}, masks, h, w, [0], 128, "bbox", temporal_blend=8)
+    occluded = composite([[run] for run in hidden], images, "bbox")[:, 28, 32, 0]
+    assert torch.equal(occluded[13:23], images[13:23, 28, 32, 0])
+    assert float(occluded[:13].min()) > 0.64 and float(occluded[23:].min()) > 0.64
+
+    # A detected size crossing can extend into oversized frames in either direction. Choose the
+    # stronger eligible neighbour, stop at the first missed frame and preserve labels and SAM IDs.
+    from math import isclose
+    def side_run(sides):
+        boxes = {i: (0, 0, side, side) for i, side in enumerate(sides) if side}
+        return r.Run(boxes, parts={i: [7] for i in boxes}, number=2, sam_id=9)
+
+    def gains_by_frame(pieces):
+        return {f: (part.blend[f - part.first] if part.blend else 1.) for part in pieces for f in part.boxes}
+
+    run = side_run([20] * 3 + [30] * 6 + [20] * 3 + [30, None, 30, 30, 30, 20])
+    hard = r.size_filtered_runs(run, 20, 0)
+    assert set(gains_by_frame(hard)) == {0, 1, 2, 9, 10, 11, 17}
+    pieces = r.size_filtered_runs(run, 20, 2)
+    assert all(part.sam_id == 9 and all(bits == [7] for bits in part.parts.values()) for part in pieces)
+    observed = gains_by_frame(pieces)
+    assert observed.keys() == {0, 1, 2, 3, 4, 7, 8, 9, 10, 11, 12, 15, 16, 17}
+    for f in (3, 8, 12, 16):
+        assert isclose(observed[f], 20/27)
+    for f in (4, 7, 15):
+        assert isclose(observed[f], 7/27)
+    assert all(observed[f] == 1 for f in (0, 1, 2, 9, 10, 11, 17))
+    overlap = gains_by_frame(r.size_filtered_runs(side_run([20]*5 + [30]*3 + [20]*5), 20, 2))
+    assert isclose(overlap[5], 20/27) and isclose(overlap[6], 7/27) and isclose(overlap[7], 20/27)
+    for subject in (0, 2):
+        rejected = side_run([30] * 19 + [20])
+        rejected.subject = subject
+        assert r.size_filtered_runs(rejected, 20, 8) == [], "one qualifying frame cannot bypass the P10 screen"
+
+    # Eligibility on one side of a cut cannot grant padded frames to the neighbouring shot.
+    masks.zero_()
+    masks[:18, 20:36, 24:40] = 1
+    masks[18:, 15:43, 18:46] = 1
+    split, _, _ = r.select_regions({}, masks, h, w, [0, 18], 16, temporal_blend=8)
+    assert set(gains_by_frame(split)) == set(range(18))
+
+    # Frozen context must contain real frames from the same shot, even when there are fewer
+    # than four available at either end. It must never add frames to the returned repair.
+    source = (torch.arange(28) / 64).view(-1, 1, 1, 1).expand(-1, 16, 16, 3).clone()
+    detected = list(range(8, 19))
+    boxes = dict.fromkeys(detected, (0., 0., 16., 16.))
+    run = r.Run(boxes, blend=[0.1, 0.4, 0.8] + [1.] * 5 + [0.8, 0.4, 0.1])
+    crop = r.Crop([run], detected, boxes, (16, 16), native_transition=True)
+    selected = torch.ones(len(detected), 16, 16, dtype=torch.bool)
+    job = r.Job(crop, 0, source[detected].half(), selected)
+    item, before = r.boundary_clip(job, source, [0, 6, 21], 8, [], 23)
+    assert before == 2 and item.seed == 23 and len(item.pixels) == 15
+    assert torch.equal(item.pixels, source[6:21].half())
+    assert not item.area[:2].any() and item.area[2:-2].all() and not item.area[-2:].any()
+    assert torch.equal(job.pixels, item.pixels[2:-2]) and torch.equal(job.area, selected)
+
+    # Two regions can have different strengths in the same latent. At the end of a packed
+    # reel, every H3 alignment token must use the final clip's held frame and strength.
+    coder = SimpleNamespace(first_stage_model=SimpleNamespace(
+        clip_length=17, tokens_chunk_size=5, vae_ratio_t=4, frame_pre_padding=3))
+    areas = torch.zeros(17, 4, 8, dtype=torch.bool)
+    areas[:, :, :6] = True
+    x = torch.arange(8)[None, None, :]
+    supports = []
+    for member in (areas & (x < 4), areas & (x >= 4)):
+        packed = r.PackedMask.empty(areas.shape)
+        packed.write(0, member)
+        supports.append(packed)
+    pixels = torch.zeros(17, 4, 8, 3)
+    first = r.Clip(pixels, areas, [], 1, ((supports[0], [0.5] * 17), (supports[1], [1.] * 17)))
+    final = r.Clip(pixels, areas, [], 2, ((None, [0.25] * 17),))
+    # Graded and ungraded faces can still share a batch when their conditioning matches.
+    same = final._replace(cond=first.cond)
+    unchanged = same._replace(temporal=())
+    assert r.reels([first, same, unchanged], 17) == [[0, 1, 2]]
+    latent = torch.ones(12, 1, 4)
+    latent[:, :, 3] = 0
+    r.apply_temporal_mask(latent, [first, final], [0, 1], [17, 17], coder)
+    assert torch.all(latent[:5, 0] == torch.tensor([0.5, 0.5, 1., 0.]))
+    assert torch.all(latent[5:, 0] == torch.tensor([0.25, 0.25, 0.25, 0.]))
+    print("region temporal blend: OK (size crossings, shared crop, shot cuts, occlusion, source pixels)")
+
+
 def test_region_redraw():
     import torch.nn.functional as F
     Fc = nodes_region
     H, W = 384, 672
+    widgets = {i.id: i for i in Fc.H3RegionRedraw.define_schema().inputs}
+    defaults = dict(seed=0, denoise=.5, refine_size=768, context=2.5, max_size=480, group_size=0,
+                    paste="mask", grow=.12, feather=.03, temporal_blend=8, compare=False)
+    assert {name: widgets[name].default for name in defaults} == defaults
+    assert widgets["seed"].control_after_generate == "fixed"
 
     def mask(*spans, n=60, size=(96, 168)):
         """[n, h, w] mask from (frames, (x0, y0, x1, y1)) on a quarter-size grid."""
@@ -1406,12 +1733,15 @@ def test_region_redraw():
     b = Fc.Run({f: box(150, 100) for f in range(20)})
     c = Fc.Run({f: box(560, 300) for f in range(20)})
     d = Fc.Run({f: box(100, 100) for f in range(30, 50)})
-    assert sorted(len(g) for g in Fc.group_runs([a, b, c, d])) == [1, 1, 2]
-    assert sorted(len(g) for g in Fc.group_runs([a, b, c, d], 0)) == [1, 1, 1, 1], "0 keeps every face alone"
+    assert sorted(len(g) for g in Fc.group_runs([a, b, c, d], 512)) == [1, 1, 2]
+    assert sorted(len(g) for g in Fc.group_runs([a, b, c, d])) == [1, 1, 1, 1], "each face has its own crop by default"
     assert len(Fc.group_runs([a, c], 2048)) == 2, "far apart, one crop is more work than two"
     row = [Fc.Run({f: box(i * 120, 100) for f in range(20)}) for i in range(5)]
-    assert all(Fc._work(g, 512, Fc.CONTEXT, 77)[2] <= Fc.GROUP_SIZE and Fc._work(g, 512, Fc.CONTEXT, 77)[1] <= Fc.MAX_CANVAS for g in Fc.group_runs(row))
-    assert len(Fc.group_runs(row)) < 5, "a row of faces shares crops"
+    groups = Fc.group_runs(row, group_size=512, size=512)
+    for group in groups:
+        _, edge, across = Fc._work(group, 512, Fc.CONTEXT, 77)
+        assert across <= 512 and edge <= Fc.MAX_CANVAS
+    assert len(groups) < 5, "a row of faces shares crops"
     # a face sharing a crop is enlarged as much as it would be alone, and has as much room around it
     _, gpos, gshape = Fc.crop_window([a, b], 1440, 2560, 512)
     _, spos, sshape = Fc.crop_window([a], 1440, 2560, 512)
@@ -1433,6 +1763,20 @@ def test_region_redraw():
     assert shape == (768, 768) and frames == list(range(60))
     assert len({p[2:] for p in pos.values()}) == 1 and pos[0][2] == pos[0][3] >= 160
     assert all(0 <= p[0] <= W - p[2] and 0 <= p[1] <= H - p[3] for p in pos.values()) and pos[59][0] > pos[0][0]
+    # A 12 px hand on a half-size mask moves 14 source pixels per frame and reverses direction.
+    hand_mask = torch.zeros(25, 48, 128, dtype=torch.bool)
+    for f in range(len(hand_mask)):
+        left = 7 * min(f, 24 - f)
+        hand_mask[f, 18:30, left:left + 12] = True
+    hand, = Fc.link_regions(Fc.split_regions(hand_mask, 96, 256)[1], [0])
+    hand_pos = Fc.crop_window([hand], 96, 256, 480, 1.5)[1]
+    for f, (x, y, cw, ch) in hand_pos.items():
+        left, top, right, bottom = hand.boxes[f]
+        assert 0 <= x <= left < right <= x + cw <= 256 and 0 <= y <= top < bottom <= y + ch <= 96
+    # A brief outstretched pose reaches both image edges, wider than the usual square canvas can fit.
+    stretched = Fc.Run({f: ((0, 20, 253, 75) if f == 12 else (110, 35, 130, 55)) for f in range(25)})
+    x, y, cw, ch = Fc.crop_window([stretched], 97, 253, 480, 1.5)[1][12]
+    assert x == 0 and cw == 253 and 0 <= y <= 20 < 75 <= y + ch <= 97
     tall = Fc.Run({f: (100, 100, 140, 300) for f in range(10)})
     window = Fc.crop_window([tall], H * 2, W, 768, 4.0)
     assert window[1][5][3] > window[1][5][2] and window[2] == (1536, 768)
@@ -1449,6 +1793,7 @@ def test_region_redraw():
     # a growing face: the paste follows it, on one grid
     grid = Fc.paste_mask([wide_run], list(range(60)), wpos, big_h, big_w)
     assert grid.shape == (60, max(p[3] for p in wpos.values()), max(p[2] for p in wpos.values()))
+    del grid
     zoomed = torch.full((60, big_h, big_w, 3), 0.25)
     sizes, areas = [], []
 
@@ -1456,19 +1801,18 @@ def test_region_redraw():
         sizes.append(tuple(crops.shape))
         assert area.shape == crops.shape[:3] and area.dtype == torch.bool and area.any()
         areas.append(float(area.float().mean()))
-        out = crops.clone()
-        out = out + 0.1  # what the VAE might do to everything
-        out[area] += 0.4
-        return out
+        out = crops + 0.1  # what the VAE might do to everything
+        return out.add_(area[..., None], alpha=0.4)
 
     def refine_one(images_, run, h, w, size=768):
         """One region through the whole of it, with the fake redraw: its crop, and before beside after."""
         crops = Fc.plan_crops([[run]], h, w, size, 4.0)
-        return crops[0], Fc.refine(images_, crops, lambda jobs: [fake(j.pixels, j.area) for j in jobs], compare=True)[0]
+        return crops[0], Fc.refine(images_, crops, lambda jobs: [fake(j.pixels, j.area) for j in jobs], compare=True)[1][0]
 
     crop2, comp2 = refine_one(zoomed, wide_run, big_h, big_w)
     assert sizes == [(60, 768, 768, 3)] and comp2.shape == (60, 768 * 2 + 4, 768, 3) and "enlarged" in crop2.text
     assert (zoomed[59] - 0.25).abs().sum() > (zoomed[0] - 0.25).abs().sum(), "more is pasted as the face grows"
+    del zoomed, comp2
 
     # only the region's frames and pixels change; drift outside it is taken out
     source = mask((range(10, 30), (40, 40, 50, 50)), (range(0, 60), (130, 60, 140, 70)))
@@ -1495,8 +1839,9 @@ def test_region_redraw():
     # the clips are only a look at it: without compare there are none, and the same is pasted
     unseen = before.clone()
     crops = Fc.plan_crops([[run0]], H, W, 768, 4.0)
-    assert Fc.refine(unseen, crops, lambda jobs: [fake(j.pixels, j.area) for j in jobs]) == []
+    assert Fc.refine(unseen, crops, lambda jobs: [fake(j.pixels, j.area) for j in jobs])[1] == []
     assert float((unseen - images).abs().max()) < 1e-6
+    del comp, unseen, images, before
 
     # refine_size sets the canvas
     other = torch.full((60, H, W, 3), 0.25)
@@ -1509,7 +1854,11 @@ def test_region_redraw():
     steady = Fc.steady_boxes(shaky)
     assert sorted(steady) == list(range(30)) and max(abs(steady[f][0] - steady[f + 1][0]) for f in range(5, 25)) < 1
     gap = Fc.Run({f: (100, 100, 140, 140) for f in list(range(10)) + list(range(30, 40))})
-    assert 11 in Fc.steady_boxes(gap) and 20 not in Fc.steady_boxes(gap), "a hidden face is not pasted over"
+    assert not set(range(10, 30)).intersection(Fc.steady_boxes(gap)), "a long occlusion is entirely unpainted"
+    for missed in (1, 4, 5):
+        boxes = {f: (100, 100, 140, 140) for f in range(32) if not (10 <= f < 10 + missed)}
+        steady = Fc.steady_boxes(Fc.Run(boxes))
+        assert set(steady) == (set(range(32)) if missed <= 4 else set(boxes))
     win = Fc.crop_window([run0], H, W, 768, 4.0)[:2]
     area = {}
     for paste, grow, feather in (("mask", 0.35, 0.12), ("bbox", 0.35, 0.12), ("mask", 0.8, 0.12), ("mask", 0.35, 0.4)):
@@ -1616,10 +1965,10 @@ def test_region_redraw():
     assert regions[5][0][1] == (40.0, 40.0, 200.0, 160.0)
     # a subject never shares a crop
     subject = Fc.Run({f: box(120, 100) for f in range(20)}, subject=1)
-    assert sorted(len(g) for g in Fc.group_runs([a, b, subject])) == [1, 2]
+    assert sorted(len(g) for g in Fc.group_runs([a, b, subject], 512)) == [1, 2]
     assert Fc.numbered({"subject_mask_2": 1, "subject_mask_1": None}) == {2: 1} and Fc.numbered(None) == {}
     text = Fc.report([subject], 16)
-    assert text.startswith("subject 1:") and "redraw" in text, "a subject is redrawn whatever its size"
+    assert text.startswith("subject 1:") and "larger than max_size" in text
 
     # before and after: one above the other for a wide crop, side by side for a tall one, never larger than needed
     wide_, tall_ = torch.zeros(3, 8, 16, 3), torch.ones(3, 16, 8, 3)
@@ -1648,7 +1997,7 @@ def test_region_redraw():
                      for f in range(t // 5 * 17 + (5 if t % 5 else 0))]
             return z[0, 0, which][..., None].expand(-1, -1, -1, 3).repeat_interleave(16, 1).repeat_interleave(16, 2)
 
-    sampled, steps = [], []
+    sampled, steps, sampled_masks = [], [], []
 
     class ToyGuider:  # samples nothing: what goes in comes out
         def __init__(self, model):
@@ -1662,6 +2011,7 @@ def test_region_redraw():
             assert denoise_mask.unbind()[0].shape == video.shape == noise.unbind()[0].shape
             assert not denoise_mask.unbind()[1].any(), "the audio is held"
             sampled.append((self.cond, video.shape[2], seed))
+            sampled_masks.append(denoise_mask.unbind()[0][0, 0].clone())
             callback(0, None, None, 1)
             return latent
 
@@ -1684,6 +2034,89 @@ def test_region_redraw():
         held = torch.tensor([f // 17 * 17 + max(a for a in ToyVAE.firsts if a <= f % 17) for f in range(len(clip.pixels))])
         assert got.shape == clip.pixels.shape and got.dtype == torch.float16
         assert float((got[:, 0, 0, 0].float() - clip.pixels[held, 0, 0, 0]).abs().max()) < 5e-4, "its own frames, in place"
+
+    # At a zoomed-in subject, SAM can abruptly shrink from a full head to a lock of hair,
+    # disappear, then find the head again. This workflow wires that same mask into both inputs.
+    # Inspect what actually reaches the sampler for both the old and enabled paths.
+    from unittest.mock import patch
+    n, h, w = 93, 64, 96
+    source = torch.linspace(0.2, 0.6, n)[:, None, None, None].expand(n, h, w, 3).clone()
+    selected = torch.zeros(n, h, w)
+    selected[:37, 14:42, 14:46] = 1
+    selected[37:55, 38:47, 12:21] = 1
+    selected[77:, 15:43, 15:47] = 1
+    args = (None, ToyVAE(), None, source, None, torch.tensor([0.7, 0.0]), 1., "p", 0, 96, 2., 16, 0, "mask", 0., 0.)
+    previous = None
+    for transition in (0, 8):
+        sampled_masks.clear()
+        with patch.object(CS, "Guider_Basic", ToyGuider), patch.object(Fc, "reference_cond", return_value=one):
+            result, previews, notes = Fc.H3RegionRedraw.execute(
+                *args, masks=selected, subject_masks={"subject_mask_1": selected},
+                subject_references={"subject_reference_1": source[:1]}, temporal_blend=transition, compare=True).result
+        assert [len(c) for c in previews] == [18], (transition, notes)
+        assert len(result) == n and torch.equal(result[~selected.bool()], source[~selected.bool()])
+        assert torch.equal(result[:37], source[:37]) and torch.equal(result[55:], source[55:])
+        assert notes.count("subject 1: frames") == 3 and notes.count("larger than max_size") == 2
+        assert "regions [" not in notes
+        inside = torch.cat([m.reshape(-1) for m in sampled_masks])
+        assert inside.min() == 0 and inside.max() == 1
+        assert not ((inside > 0) & (inside < 1)).any(), "natural subject entrances and exits stay at full strength"
+        if previous is not None:
+            assert torch.equal(previous, result)
+        previous = result
+
+    # Ordinary and reference-guided crops borrow the same oversized frames. Subject number 2
+    # must keep its own reference conditioning across both newly split sampling jobs.
+    source = source[:48]
+    selected = torch.zeros(48, h, w)
+    selected[:10, 20:40, 32:52] = 1
+    selected[10:32, 15:45, 27:57] = 1
+    selected[32:, 20:40, 32:52] = 1
+    clip = NS(tokenize=lambda text: text, encode_from_tokens_scheduled=lambda _: one)
+    args = (None, ToyVAE(), clip, source, None, torch.tensor([0.7, 0.0]), 1., "p", 0, 96, 2., 20, 0, "mask", 0., 0.)
+    reference_image = source[:1]
+    subject_inputs = {"subject_masks": {"subject_mask_2": selected},
+                      "subject_references": {"subject_reference_1": source[1:2], "subject_reference_2": reference_image}}
+    for inputs in ({}, subject_inputs):
+        for transition, span_lengths, untouched in ((0, [10, 16], slice(10, 32)), (8, [18, 24], slice(18, 24))):
+            sampled.clear()
+            sampled_masks.clear()
+            with patch.object(CS, "Guider_Basic", ToyGuider), patch.object(Fc, "reference_cond", return_value=two) as ref:
+                result, previews, notes = Fc.H3RegionRedraw.execute(
+                    *args, masks=selected, temporal_blend=transition, compare=True, **inputs).result
+            assert [len(c) for c in previews] == span_lengths
+            assert torch.equal(result[~selected.bool()], source[~selected.bool()])
+            assert torch.equal(result[untouched], source[untouched])
+            inside = torch.cat([m.reshape(-1) for m in sampled_masks])
+            assert bool(((inside > 0) & (inside < 1)).any()) == bool(transition)
+            if inputs:
+                ref.assert_called_once()
+                assert ref.call_args.args[3] is reference_image
+                assert all(cond is two for cond, *_ in sampled)
+                assert "subject reference 1 has no subject mask" in notes
+                assert sum(line.startswith("crop ") for line in notes.splitlines()) == 2 and "regions [" not in notes
+                if transition:
+                    assert any("subject 2" in line and "graded denois" in line for line in notes.splitlines())
+            else:
+                ref.assert_not_called()
+                assert all(cond is one for cond, *_ in sampled)
+
+    # A subject can gather two small nearby mask fragments into one oversized head. The same
+    # mask on the ordinary input must not secretly repair those otherwise-eligible fragments.
+    fragments = torch.zeros(12, h, w)
+    fragments[:, 10:26, 10:26] = fragments[:, 10:26, 32:48] = 1
+    ordinary, _, _ = Fc.select_regions({}, fragments, h, w, [0], 16)
+    assert len(ordinary) == 2
+    with patch.object(Fc, "redraw_batch") as sampler_call, patch.object(Fc, "reference_cond") as encode_reference:
+        original = source[:12]
+        out, _, notes = Fc.H3RegionRedraw.execute(
+            None, ToyVAE(), clip, original, None, torch.tensor([0.7, 0.0]), 1., "p", 0, 96, 2., 16, 0,
+            "mask", 0., 0., masks=fragments, subject_masks={"subject_mask_2": fragments},
+            subject_references={"subject_reference_2": reference_image}, temporal_blend=8).result
+        assert out is original and "subject 2:" in notes and "larger than max_size" in notes
+        assert "region 1:" not in notes
+        sampler_call.assert_not_called()
+        encode_reference.assert_not_called()
 
     # node: an empty mask returns the frames untouched; a wrong mask count is an error
     frames_in = torch.zeros(60, H, W, 3)
@@ -1728,6 +2161,97 @@ def test_docs_and_locales():
     print(f"docs / locales: OK ({len(ids)} nodes × en, zh; {len(keys_en)} UI strings)")
 
 
+def test_region_clip_residency():
+    from types import SimpleNamespace
+    from unittest.mock import Mock, patch
+    from comfy import model_management as mm
+    from comfy.model_patcher import ModelPatcher
+
+    encoder, model = Mock(spec=ModelPatcher), Mock(spec=ModelPatcher)
+    encoder.load_device = model.load_device = torch.device("cuda:0")
+    encoder.is_dynamic.return_value = True
+    encoder.is_clone.return_value = False
+    encoder.model_size.return_value = model.model_size.return_value = 12
+    clip = SimpleNamespace(patcher=encoder)
+    release = nodes_region.release_finished_text_encoder
+    with patch.object(mm, "unload_model_and_clones", create=True) as unload, patch.object(mm, "get_total_memory") as total:
+        total.return_value = 16
+        release(clip, model)
+        unload.assert_called_once_with(encoder, unload_additional_models=False)
+        unload.reset_mock()
+        total.return_value = 24
+        release(clip, model)
+        total.return_value = 16
+        encoder.is_clone.return_value = True
+        release(clip, model)
+        encoder.is_clone.return_value = False
+        model.load_device = torch.device("cuda:1")
+        release(clip, model)
+        model.load_device = encoder.load_device
+        encoder.is_dynamic.return_value = False
+        release(clip, model)
+        release(SimpleNamespace(), model)
+        unload.assert_not_called()
+    print("region text encoder residency: OK")
+
+
+def test_region_encode_staging():
+    from collections import deque
+    from types import SimpleNamespace as NS
+    from comfy.sd import VAE
+    from comfy.ldm.minimax.vae import MiniMaxH3VideoVAE
+
+    vae = VAE(no_init=True)
+    vae.vae_dtype = torch.float16
+    vae.first_stage_model = MiniMaxH3VideoVAE.__new__(MiniMaxH3VideoVAE)
+    vae.process_input = lambda x: x * 2.0 - 1.0
+    assert nodes_region._native_half_input(vae)
+    bits = torch.arange(65536, dtype=torch.int32).to(torch.int16).view(torch.float16)
+    # Include both signs of zero, subnormals, infinities and all NaN payloads.
+    assert torch.equal(vae.process_input(bits).view(torch.int16),
+                       vae.process_input(bits.float()).half().view(torch.int16))
+    vae.vae_dtype = torch.float32
+    assert not nodes_region._native_half_input(vae)
+    vae.vae_dtype = torch.float16
+    vae.process_input = lambda x: x * 1.5 - 1.0
+    assert not nodes_region._native_half_input(vae)
+    vae.process_input = lambda x: x * 2.0 - 1.0
+    vae.encode = lambda x: x
+    assert not nodes_region._native_half_input(vae)
+
+    coder = NS(first_stage_model=NS(vae_ratio_t=4, tokens_chunk_size=5, frame_pre_padding=3))
+    rng = torch.Generator().manual_seed(7)
+    for n in (1, 2, 5, 16, 17, 18, 22, 23, 37):
+        aligned = n + (5 - n) % 17
+        t = ((aligned - 5) // 17) * 5 + 2
+        for h, w in ((16, 20), (17, 19)):
+            for mask in (torch.randint(0, 20, (n, h, w), generator=rng) == 0,
+                         torch.rand(n, h, w, generator=rng)):
+                held = nodes_region._hold_to(mask, aligned)
+                pos, frames = 0, []
+                for i in range(t):
+                    end = min(pos + (1 if i % 5 == 0 else 4), aligned)
+                    frames.append(held[pos:aligned if i + 1 == t else end].float().amax(0))
+                    pos = end
+                expected = torch.nn.functional.adaptive_max_pool2d(torch.stack(frames), (4, 5))
+                assert torch.equal(nodes_region.latent_area(mask, (t, 4, 5), coder), expected)
+
+    # A reel shared by clips 0 and 2 still decodes before clip 1. Crops must paste in 0,1,2 order.
+    calls = []
+    def decode(latent):
+        calls.append(int(latent.item()))
+        return latent.reshape(1, 1, 1, 1).expand(1, 2, 2, 3)
+    reel02 = torch.tensor([1., 3.]).reshape(1, 1, 2, 1, 1)
+    reel1 = torch.tensor([2.]).reshape(1, 1, 1, 1, 1)
+    sampled = deque([([0, 2], [1, 1], reel02), ([1], [1], reel1)])
+    decoded = nodes_region._decoded_crops(NS(decode=decode), sampled, [1, 1, 1], 1, 1, 0., 0.)
+    assert not calls
+    assert int(next(decoded)[0, 0, 0, 0]) == 1 and calls == [1]
+    assert int(next(decoded)[0, 0, 0, 0]) == 2 and calls == [1, 3, 2]
+    assert int(next(decoded)[0, 0, 0, 0]) == 3 and list(decoded) == []
+    print("region encode staging: OK")
+
+
 def test_example_workflows():
     import json
     ids = {n.define_schema().node_id for n in pkg.NODES}
@@ -1761,7 +2285,9 @@ def test_registration():
 if __name__ == "__main__":
     for test in [test_tree_algebra, test_cross_and_rebuild, test_data_nodes, test_number_slider, test_panel,
                  test_tree_nodes, test_list_nodes, test_grasshopper_matching, test_nested_trees, test_xy_lists, test_image_grid, test_grid_layout, test_image_nodes,
-                 test_compare_and_video_grid, test_load_media, test_files, test_sampling, test_region_redraw,
+                 test_compare_and_video_grid, test_load_media, test_files, test_sampling, test_region_memory,
+                 test_region_multiple_masks, test_region_temporal_blend, test_region_redraw, test_region_encode_staging,
+                 test_region_clip_residency,
                  test_live_preview, test_docs_and_locales, test_example_workflows, test_registration]:
         test()
     print("ALL OK")

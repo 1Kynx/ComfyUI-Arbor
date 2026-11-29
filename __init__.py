@@ -33,4 +33,6 @@ class ArborExtension(ComfyExtension):
 
 
 async def comfy_entrypoint() -> ArborExtension:
+    from .arbor.region_sam_prompt import register
+    register()
     return ArborExtension()

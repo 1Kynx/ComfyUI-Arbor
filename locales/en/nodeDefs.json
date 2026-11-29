@@ -1495,67 +1495,67 @@
   },
   "Arbor_H3RegionRedraw": {
     "display_name": "Region Redraw for MiniMax H3",
-    "description": "Repair the small faces of a finished video, which is what its defaults are for. With other settings it repairs or replaces anything else in a mask, from a reference picture if you like. Other frames and pixels stay as they are.",
+    "description": "Repair masked details in a finished video, including faces, hands and objects. You can also replace a masked subject using a reference picture.",
     "inputs": {
+      "images": {
+        "name": "images",
+        "tooltip": "The finished video's frames."
+      },
       "model": {
         "name": "model",
         "tooltip": "The H3 model, after its LoRAs. Connect it before Tiled Refine: a crop needs no tiling."
-      },
-      "vae": {
-        "name": "vae",
-        "tooltip": "The H3 video VAE."
       },
       "clip": {
         "name": "clip",
         "tooltip": "The H3 text encoder."
       },
-      "images": {
-        "name": "images",
-        "tooltip": "The finished video's frames."
+      "vae": {
+        "name": "vae",
+        "tooltip": "The H3 video VAE."
       },
       "masks": {
         "name": "masks",
-        "tooltip": "What to redraw from the prompt, one mask per frame. Any mask will do. With core SAM3, use SAM3 Video Track, then SAM3 Track to Mask, and list the objects you want in its `object_indices`. Write the tracker's prompt with a count, like `face:16`: `:N` is how many to find, and plain `face` finds one. Subjects can stay in this mask: their own masks take them out."
+        "tooltip": "One mask per frame. To repair several tracked objects separately, connect the native SAM3 Track to Mask output here, enter their IDs (e.g. `5,9`) in its `object_indices`, and set group size to 0. Subject masks take precedence where they overlap."
       },
       "subject_masks": {
         "name": "subject_masks",
-        "tooltip": "One mask per subject. Each is redrawn alone, from the reference of the same number. Without a reference it is redrawn alone from the prompt, which also keeps two touching regions apart."
+        "tooltip": "One mask per subject. Each is filtered by max_size and redrawn separately using the reference of the same number, or the prompt when no reference is connected. Subject masks take precedence over ordinary masks."
       },
       "subject_masks_subject_mask_1": {
         "name": "subject_mask_1",
-        "tooltip": "One mask per subject. Each is redrawn alone, from the reference of the same number. Without a reference it is redrawn alone from the prompt, which also keeps two touching regions apart."
+        "tooltip": "One mask per subject. Each is filtered by max_size and redrawn separately using the reference of the same number, or the prompt when no reference is connected. Subject masks take precedence over ordinary masks."
       },
       "subject_masks_subject_mask_2": {
         "name": "subject_mask_2",
-        "tooltip": "One mask per subject. Each is redrawn alone, from the reference of the same number. Without a reference it is redrawn alone from the prompt, which also keeps two touching regions apart."
+        "tooltip": "One mask per subject. Each is filtered by max_size and redrawn separately using the reference of the same number, or the prompt when no reference is connected. Subject masks take precedence over ordinary masks."
       },
       "subject_masks_subject_mask_3": {
         "name": "subject_mask_3",
-        "tooltip": "One mask per subject. Each is redrawn alone, from the reference of the same number. Without a reference it is redrawn alone from the prompt, which also keeps two touching regions apart."
+        "tooltip": "One mask per subject. Each is filtered by max_size and redrawn separately using the reference of the same number, or the prompt when no reference is connected. Subject masks take precedence over ordinary masks."
       },
       "subject_masks_subject_mask_4": {
         "name": "subject_mask_4",
-        "tooltip": "One mask per subject. Each is redrawn alone, from the reference of the same number. Without a reference it is redrawn alone from the prompt, which also keeps two touching regions apart."
+        "tooltip": "One mask per subject. Each is filtered by max_size and redrawn separately using the reference of the same number, or the prompt when no reference is connected. Subject masks take precedence over ordinary masks."
       },
       "subject_masks_subject_mask_5": {
         "name": "subject_mask_5",
-        "tooltip": "One mask per subject. Each is redrawn alone, from the reference of the same number. Without a reference it is redrawn alone from the prompt, which also keeps two touching regions apart."
+        "tooltip": "One mask per subject. Each is filtered by max_size and redrawn separately using the reference of the same number, or the prompt when no reference is connected. Subject masks take precedence over ordinary masks."
       },
       "subject_masks_subject_mask_6": {
         "name": "subject_mask_6",
-        "tooltip": "One mask per subject. Each is redrawn alone, from the reference of the same number. Without a reference it is redrawn alone from the prompt, which also keeps two touching regions apart."
+        "tooltip": "One mask per subject. Each is filtered by max_size and redrawn separately using the reference of the same number, or the prompt when no reference is connected. Subject masks take precedence over ordinary masks."
       },
       "subject_masks_subject_mask_7": {
         "name": "subject_mask_7",
-        "tooltip": "One mask per subject. Each is redrawn alone, from the reference of the same number. Without a reference it is redrawn alone from the prompt, which also keeps two touching regions apart."
+        "tooltip": "One mask per subject. Each is filtered by max_size and redrawn separately using the reference of the same number, or the prompt when no reference is connected. Subject masks take precedence over ordinary masks."
       },
       "subject_masks_subject_mask_8": {
         "name": "subject_mask_8",
-        "tooltip": "One mask per subject. Each is redrawn alone, from the reference of the same number. Without a reference it is redrawn alone from the prompt, which also keeps two touching regions apart."
+        "tooltip": "One mask per subject. Each is filtered by max_size and redrawn separately using the reference of the same number, or the prompt when no reference is connected. Subject masks take precedence over ordinary masks."
       },
       "subject_masks_subject_mask_9": {
         "name": "subject_mask_9",
-        "tooltip": "One mask per subject. Each is redrawn alone, from the reference of the same number. Without a reference it is redrawn alone from the prompt, which also keeps two touching regions apart."
+        "tooltip": "One mask per subject. Each is filtered by max_size and redrawn separately using the reference of the same number, or the prompt when no reference is connected. Subject masks take precedence over ordinary masks."
       },
       "subject_references": {
         "name": "subject_references",
@@ -1603,51 +1603,55 @@
       },
       "sigmas": {
         "name": "sigmas",
-        "tooltip": "Redraw strength, as on a custom sampler. Repair with Manual Sigmas `0.7, 0.494118, 0`. To replace something, start near 1."
-      },
-      "denoise": {
-        "name": "denoise",
-        "tooltip": "How much of `sigmas` to take, from its end, exactly as Split Sigmas Denoise does: the steps are counted, not the noise levels. 1 takes them all, as they come. 0.5 of `0.7, 0.494118, 0` takes `0.494118, 0`; 0.5 of a schedule from 1.0 takes its lower half. 0 leaves everything as it was."
+        "tooltip": "Connect an upstream schedule. The hand repair used the full six-step Pika schedule in Manual Sigmas: `1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0`."
       },
       "prompt": {
         "name": "prompt",
-        "tooltip": "What the regions should look like, subjects included, in H3's prompt format. The default repairs faces in any style; change it for anything else. With a subject reference, `<Picture 1>` is that subject's picture. See Writing the prompt."
+        "tooltip": "Describe the masked detail in H3's prompt format. The default follows the source appearance, motion and style for faces, hands and other subjects. With a subject reference, `<Picture 1>` is that subject's picture. See Writing the prompt."
       },
       "seed": {
         "name": "seed",
-        "tooltip": "Noise seed. Each crop adds its own offset."
+        "tooltip": "Noise seed, fixed at 0 by default. Each crop adds its own offset."
+      },
+      "denoise": {
+        "name": "denoise",
+        "tooltip": "Fraction of the input steps to run, counting from the end as in Split Sigmas Denoise. The default 0.50 takes the last three steps of the six-step Pika schedule (`0.8, 0.571429, 0.333333, 0`). Use 1 to run the entire connected schedule or 0 to skip the redraw."
       },
       "refine_size": {
         "name": "refine_size",
-        "tooltip": "Short edge a crop is enlarged to before it is redrawn. 448 repairs faces as well as 512 in two thirds of the time: H3's VAE works in 256 px tiles, 4 for a 448 canvas and 9 for 512. 640 costs the VAE what 512 does and gives the face half as many pixels again. For replacing something, 768, the short edge of H3's native 1344 × 768."
+        "tooltip": "Short edge of the redraw canvas in pixels. The default is 768. Larger canvases give the region more pixels and increase VAE and sampling cost."
       },
       "context": {
         "name": "context",
-        "tooltip": "Crop size as a multiple of the region. Lower lets it fill the crop and enlarges it more; higher shows the model more of what surrounds it. 2 keeps faces closest to the original at the same speed as 4; below 2 the redrawn area can reach the crop's edge."
+        "tooltip": "Crop size relative to the region, default 2.5. Increase it to show more of the surrounding image."
       },
       "max_size": {
         "name": "max_size",
-        "tooltip": "Regions in `masks` that never get smaller than this many pixels stay as they are. One that does, as in a push-in, is redrawn whole. Subjects are always redrawn."
+        "tooltip": "Long-edge limit in source pixels for both ordinary and subject masks, default 480. A track qualifies when its 10th percentile is at or below the limit. Eligible frames use the selected denoise strength, including for subjects with a reference picture."
       },
       "group_size": {
         "name": "group_size",
-        "tooltip": "How far across, in pixels of the video, a crop shared by nearby regions may be. They share one only when that is less work than a crop each, and each keeps the room around it and the enlargement it would have alone, so they are drawn as well; the shared canvas also stays within 1536 pixels, which can stop a group sooner. 0 gives every region a crop of its own."
+        "tooltip": "The default 0 gives each region its own crop. A positive value limits the width and height of a shared crop in source pixels. Nearby regions share a crop when it saves work and preserves their context and enlargement. The shared canvas is limited to 1536 pixels."
       },
       "paste": {
         "name": "paste",
-        "tooltip": "What is redrawn and pasted back: `mask` follows the mask's outline, `bbox` is a steady box around it, which leaves room for something of another shape."
+        "tooltip": "`mask` follows the selection on each source frame. With zero mask growth, feathering stays inside the selection and an empty frame gets no repair. `bbox` uses a steady rectangle around the region."
       },
       "grow": {
         "name": "grow",
-        "tooltip": "How far the redrawn area reaches past the mask, as a share of the region's size. For a face at 0.7 it needs to cover the hair. Starting near 1, set it to 0: what lies past the mask is what holds the pose."
+        "tooltip": "Mask expansion as a fraction of the region size. The default is 0.12. Set to 0 to use the original mask boundary."
       },
       "feather": {
         "name": "feather",
-        "tooltip": "Softness of the pasted edge, as a share of the region's size."
+        "tooltip": "Softness of the pasted edge, as a share of the region's size. The default is 0.03."
+      },
+      "temporal_blend": {
+        "name": "temporal_blend",
+        "tooltip": "Maximum number of tracked frames above max_size to use for a transition at a size crossing. The default is 8. Set to 0 to stop the repair at the size limit. Applies to ordinary and subject masks."
       },
       "compare": {
         "name": "compare",
-        "tooltip": "Also make the `compare` output: each crop before and after it was redrawn. Off, the node is a few seconds quicker and needs much less memory, and whatever is connected to that output is skipped with a note saying why."
+        "tooltip": "Off by default. Enable to output a before-and-after clip for each crop. Enabling comparison uses additional time and memory. When off, nodes connected to the comparison output are skipped."
       }
     },
     "outputs": {
@@ -1657,7 +1661,7 @@
       },
       "1": {
         "name": "compare",
-        "tooltip": "Only when `compare` is on. Each crop before and after it was redrawn, at the canvas size, as a list with one clip per crop: one above the other when the crop is wider than tall, side by side when it is taller."
+        "tooltip": "With `compare` enabled, each clip shows a crop before and after the paste. Clips are ordered by their source start frame, listed in the report. Use the source frame rate for playback."
       },
       "2": {
         "name": "report",
