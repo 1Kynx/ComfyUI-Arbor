@@ -1559,43 +1559,43 @@
       },
       "subject_references": {
         "name": "subject_references",
-        "tooltip": "The picture for the subject mask of the same number. The prompt calls it `<Picture 1>`, whichever subject it is."
+        "tooltip": "H3 encodes each picture with its native `max` reference size for the matching subject. The node passes your prompt as written. Use `<Picture 1>` to describe how the subject should use that picture. Larger references can increase sampling time."
       },
       "subject_references_subject_reference_1": {
         "name": "subject_reference_1",
-        "tooltip": "The picture for the subject mask of the same number. The prompt calls it `<Picture 1>`, whichever subject it is."
+        "tooltip": "H3 encodes each picture with its native `max` reference size for the matching subject. The node passes your prompt as written. Use `<Picture 1>` to describe how the subject should use that picture. Larger references can increase sampling time."
       },
       "subject_references_subject_reference_2": {
         "name": "subject_reference_2",
-        "tooltip": "The picture for the subject mask of the same number. The prompt calls it `<Picture 1>`, whichever subject it is."
+        "tooltip": "H3 encodes each picture with its native `max` reference size for the matching subject. The node passes your prompt as written. Use `<Picture 1>` to describe how the subject should use that picture. Larger references can increase sampling time."
       },
       "subject_references_subject_reference_3": {
         "name": "subject_reference_3",
-        "tooltip": "The picture for the subject mask of the same number. The prompt calls it `<Picture 1>`, whichever subject it is."
+        "tooltip": "H3 encodes each picture with its native `max` reference size for the matching subject. The node passes your prompt as written. Use `<Picture 1>` to describe how the subject should use that picture. Larger references can increase sampling time."
       },
       "subject_references_subject_reference_4": {
         "name": "subject_reference_4",
-        "tooltip": "The picture for the subject mask of the same number. The prompt calls it `<Picture 1>`, whichever subject it is."
+        "tooltip": "H3 encodes each picture with its native `max` reference size for the matching subject. The node passes your prompt as written. Use `<Picture 1>` to describe how the subject should use that picture. Larger references can increase sampling time."
       },
       "subject_references_subject_reference_5": {
         "name": "subject_reference_5",
-        "tooltip": "The picture for the subject mask of the same number. The prompt calls it `<Picture 1>`, whichever subject it is."
+        "tooltip": "H3 encodes each picture with its native `max` reference size for the matching subject. The node passes your prompt as written. Use `<Picture 1>` to describe how the subject should use that picture. Larger references can increase sampling time."
       },
       "subject_references_subject_reference_6": {
         "name": "subject_reference_6",
-        "tooltip": "The picture for the subject mask of the same number. The prompt calls it `<Picture 1>`, whichever subject it is."
+        "tooltip": "H3 encodes each picture with its native `max` reference size for the matching subject. The node passes your prompt as written. Use `<Picture 1>` to describe how the subject should use that picture. Larger references can increase sampling time."
       },
       "subject_references_subject_reference_7": {
         "name": "subject_reference_7",
-        "tooltip": "The picture for the subject mask of the same number. The prompt calls it `<Picture 1>`, whichever subject it is."
+        "tooltip": "H3 encodes each picture with its native `max` reference size for the matching subject. The node passes your prompt as written. Use `<Picture 1>` to describe how the subject should use that picture. Larger references can increase sampling time."
       },
       "subject_references_subject_reference_8": {
         "name": "subject_reference_8",
-        "tooltip": "The picture for the subject mask of the same number. The prompt calls it `<Picture 1>`, whichever subject it is."
+        "tooltip": "H3 encodes each picture with its native `max` reference size for the matching subject. The node passes your prompt as written. Use `<Picture 1>` to describe how the subject should use that picture. Larger references can increase sampling time."
       },
       "subject_references_subject_reference_9": {
         "name": "subject_reference_9",
-        "tooltip": "The picture for the subject mask of the same number. The prompt calls it `<Picture 1>`, whichever subject it is."
+        "tooltip": "H3 encodes each picture with its native `max` reference size for the matching subject. The node passes your prompt as written. Use `<Picture 1>` to describe how the subject should use that picture. Larger references can increase sampling time."
       },
       "sampler": {
         "name": "sampler",
@@ -1607,7 +1607,7 @@
       },
       "prompt": {
         "name": "prompt",
-        "tooltip": "Describe the masked detail in H3's prompt format. The default follows the source appearance, motion and style for faces, hands and other subjects. With a subject reference, `<Picture 1>` is that subject's picture. See Writing the prompt."
+        "tooltip": "Describe the masked detail in H3's prompt format. The default follows the source appearance, motion and style for faces, hands and other subjects. With a subject reference, `<Picture 1>` is that subject's picture. At denoise 1, include `<Video 1>` to use the same subject's source crop as a motion reference."
       },
       "seed": {
         "name": "seed",
@@ -1615,15 +1615,15 @@
       },
       "denoise": {
         "name": "denoise",
-        "tooltip": "Fraction of the input steps to run, counting from the end as in Split Sigmas Denoise. The default 0.50 takes the last three steps of the six-step Pika schedule (`0.8, 0.571429, 0.333333, 0`). Use 1 to run the entire connected schedule or 0 to skip the redraw."
+        "tooltip": "For face or hand repair, the default 0.50 uses the last three steps of a six-step Pika schedule (`0.8, 0.571429, 0.333333, 0`). For person or object replacement, set 1.0 to use the full connected schedule. A reference image uses the strength you set. Set 0 to skip the redraw."
       },
       "refine_size": {
         "name": "refine_size",
-        "tooltip": "Short edge of the redraw canvas in pixels. The default is 768. Larger canvases give the region more pixels and increase VAE and sampling cost."
+        "tooltip": "Short edge of the redraw canvas for one region, rounded to the nearest multiple of 32. The default is 480 pixels. A shared crop can use a larger canvas. The subject keeps its aspect ratio at frame edges."
       },
       "context": {
         "name": "context",
-        "tooltip": "Crop size relative to the region, default 2.5. Increase it to show more of the surrounding image."
+        "tooltip": "Maximum crop size relative to the region, default 2.5. A small region keeps the requested context. As it grows, the crop smoothly trims background to fit the redraw canvas while retaining the mask and its blend edge."
       },
       "max_size": {
         "name": "max_size",
@@ -1639,11 +1639,11 @@
       },
       "grow": {
         "name": "grow",
-        "tooltip": "Mask expansion as a fraction of the region size. The default is 0.12. Set to 0 to use the original mask boundary."
+        "tooltip": "Expansion in source pixels, relative to the region size. The default is 0.10. In mask mode it follows the contour at a uniform Euclidean distance. Set to 0 to use the original mask boundary."
       },
       "feather": {
         "name": "feather",
-        "tooltip": "Softness of the pasted edge, as a share of the region's size. The default is 0.03."
+        "tooltip": "Width of the denoise transition during sampling, relative to the region size. The default is 0.05. At zero mask growth the fade runs inward and shortens on thin features. Set to 0 for a hard sampling mask."
       },
       "temporal_blend": {
         "name": "temporal_blend",
@@ -1661,7 +1661,7 @@
       },
       "2": {
         "name": "refined_clips",
-        "tooltip": "The matching crops straight from the H3 VAE decoder, before alignment, color correction or feathering. Connect after a run to read the cached frames."
+        "tooltip": "The matching crops straight from the H3 VAE decoder, with the sampled edge, before alignment and compositing. Connect after a run to read the cached frames."
       },
       "3": {
         "name": "report",

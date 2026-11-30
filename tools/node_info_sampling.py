@@ -154,23 +154,23 @@ node("Arbor_H3RegionRedraw", en=dict(
             "images": "The finished video's frames.",
             "masks": "One mask per frame. To repair several tracked objects separately, connect the native SAM3 Track to Mask output here, enter their IDs (e.g. `5,9`) in its `object_indices`, and set group size to 0. Subject masks take precedence where they overlap.",
             "subject_masks": "One mask per subject. Each is filtered by max_size and redrawn separately using the reference of the same number, or the prompt when no reference is connected. Subject masks take precedence over ordinary masks.",
-            "subject_references": "The picture for the subject mask of the same number. The prompt calls it `<Picture 1>`, whichever subject it is.",
+            "subject_references": "H3 encodes each picture with its native `max` reference size for the matching subject. The node passes your prompt as written. Use `<Picture 1>` to describe how the subject should use that picture. Larger references can increase sampling time.",
             "sampler": "From KSamplerSelect, as on a custom sampler. Tested with `lcm`.",
             "sigmas": "Connect an upstream schedule. The hand repair used the full six-step Pika schedule in Manual Sigmas: `1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0`.",
-            "denoise": "Fraction of the input steps to run, counting from the end as in Split Sigmas Denoise. The default 0.50 takes the last three steps of the six-step Pika schedule (`0.8, 0.571429, 0.333333, 0`). Use 1 to run the entire connected schedule or 0 to skip the redraw.",
-            "prompt": "Describe the masked detail in H3's prompt format. The default follows the source appearance, motion and style for faces, hands and other subjects. With a subject reference, `<Picture 1>` is that subject's picture. See Writing the prompt.",
+            "denoise": "For face or hand repair, the default 0.50 uses the last three steps of a six-step Pika schedule (`0.8, 0.571429, 0.333333, 0`). For person or object replacement, set 1.0 to use the full connected schedule. A reference image uses the strength you set. Set 0 to skip the redraw.",
+            "prompt": "Describe the masked detail in H3's prompt format. The default follows the source appearance, motion and style for faces, hands and other subjects. With a subject reference, `<Picture 1>` is that subject's picture. At denoise 1, include `<Video 1>` to use the same subject's source crop as a motion reference.",
             "seed": "Noise seed, fixed at 0 by default. Each crop adds its own offset.",
-            "refine_size": "Short edge of the redraw canvas in pixels. The default is 768. Larger canvases give the region more pixels and increase VAE and sampling cost.",
-            "context": "Crop size relative to the region, default 2.5. Increase it to show more of the surrounding image.",
+            "refine_size": "Short edge of the redraw canvas for one region, rounded to the nearest multiple of 32. The default is 480 pixels. A shared crop can use a larger canvas. The subject keeps its aspect ratio at frame edges.",
+            "context": "Maximum crop size relative to the region, default 2.5. A small region keeps the requested context. As it grows, the crop smoothly trims background to fit the redraw canvas while retaining the mask and its blend edge.",
             "max_size": "Long-edge limit in source pixels for both ordinary and subject masks, default 480. A track qualifies when its 10th percentile is at or below the limit. Eligible frames use the selected denoise strength, including for subjects with a reference picture.",
             "group_size": "The default 0 gives each region its own crop. A positive value limits the width and height of a shared crop in source pixels. Nearby regions share a crop when it saves work and preserves their context and enlargement. The shared canvas is limited to 1536 pixels.",
             "paste": "`mask` follows the selection on each source frame. With zero mask growth, feathering stays inside the selection and an empty frame gets no repair. `bbox` uses a steady rectangle around the region.",
-            "grow": "Mask expansion as a fraction of the region size. The default is 0.12. Set to 0 to use the original mask boundary.",
-            "feather": "Softness of the pasted edge, as a share of the region's size. The default is 0.03.",
+            "grow": "Expansion in source pixels, relative to the region size. The default is 0.10. In mask mode it follows the contour at a uniform Euclidean distance. Set to 0 to use the original mask boundary.",
+            "feather": "Width of the denoise transition during sampling, relative to the region size. The default is 0.05. At zero mask growth the fade runs inward and shortens on thin features. Set to 0 for a hard sampling mask.",
             "temporal_blend": "Maximum number of tracked frames above max_size to use for a transition at a size crossing. The default is 8. Set to 0 to stop the repair at the size limit. Applies to ordinary and subject masks."},
     outputs=["The video with the regions redrawn and pasted back at the source resolution.",
              "One source clip per crop at the sampling size, in report order. Cached in CPU memory on the first run.",
-             "The matching crops straight from the H3 VAE decoder, before alignment, color correction or feathering. Connect after a run to read the cached frames.",
+             "The matching crops straight from the H3 VAE decoder, with the sampled edge, before alignment and compositing. Connect after a run to read the cached frames.",
              "One line per region with its number, frames, position, size and repair status, followed by the crops in playback order."],
     doc="""## What it is for
 A face a few dozen pixels wide is more than the model can draw at 2K. More tiles, more steps or a sharper guide don't change that: it still has the same pixels. This node gives each masked region a canvas of its own.
@@ -222,7 +222,12 @@ Write in English, as the guide does. Text that shows on screen goes in double qu
 ## How it works
 1. Every separate piece of a mask is a region. Each is followed from frame to frame by where it is and how large, within a shot, so something that is there for two seconds costs nothing afterwards. A region hidden for up to a second is picked up again.
 2. Each region gets a crop that holds still, and moves only when the region would near its edge: the model takes a moving crop for a moving camera, and shakes what surrounds the region. It grows with the region in a push-in. The crop is enlarged to `refine_size` and redrawn without a guide. Only the area around the mask is redrawn, as with Set Latent Noise Mask: the rest of the crop stays and gives the model something to match. Regions that are on screen together and near each other share a crop when that is less work, each as large on its canvas as it would be alone. H3 samples one video at a time and every call costs about as much as a small crop does, so crops of one canvas are put one after another into one video, cut to cut, and sampled together: each starts on a clip of the VAE, which encodes clips apart, so none leaks into the next. In a crowd this is up to about twice as quick.
-3. Each redrawn frame is first laid back over the original, region by region: moved by the fraction of a pixel or the few pixels it came out off, and brought back to its size if it came out a little larger or smaller. A redraw that drifts or breathes a little from frame to frame would otherwise make its region shake or pulse against what is around it. Subjects are drawn anew and are not moved. Then the result is shrunk and feathered back in. Crops are cut and pasted at their exact, fractional place, so a crop that grows in a push-in does not shake by each frame's rounding either.
+3. Before pasting, the node compares source and generated detail at quarter resolution and compensates for smooth lighting and contrast changes. If the masked RMS difference stays within one 8-bit brightness level throughout the window, the redraw keeps its generated geometry. Each region in a shared crop is checked separately. A window with a structural change uses the usual per-frame translation and uniform-scale fit for each ordinary region. For a subject, an edge correction or adjacent change above 1.25% of the canvas short edge (6 pixels at 480), or a scale change above 5%, keeps the generated geometry throughout the window. Accepted subject corrections ease to zero at sampling-window boundaries.
+4. With feather enabled, every sampling step receives the mean edit strength within each video latent cell and its source frames. Partially covered cells retain some of the source latent as the model draws. The decoded crop already contains the transition. Compositing at the original fractional crop coordinates uses the footprint of the edit to protect surrounding pixels.
+
+With adaptive context, a distant face can use the full requested surroundings. The node compares the largest requested crop height with the 10th percentile across the track. If the largest exceeds it by more than 35%, the crop changes size smoothly, including when a long close-up follows a wide view. When a single region needs less than 2× enlargement, a context value above 1.5 gradually tightens toward a closer view. The crop centre has room to stay still as the mask edge moves. If the region and its blend edge already exceed the canvas, the crop keeps their visible extent and scales it to fit. The maximum-size filter measures the long edge of each source mask.
+
+A continuous region within one shot stays in a single sampling window for up to 362 frames (about 15 seconds at 24 fps). A 294-frame track is sampled end to end. Longer tracks are split into windows. Longer windows require more memory during sampling.
 
 Connect KSamplerSelect and Manual Sigmas as you would on a custom sampler.
 
@@ -231,7 +236,7 @@ A 768p shot of 243 frames with 22 crops and two steps took 268 s at `refine_size
 
 The main IMAGE output keeps the input dimensions and dtype. A float32 RGB frame takes 12 bytes per pixel. The node requests reusable memory from ComfyUI and copies the original frames in batches at the first paste. Both input and output need to fit.
 
-To compare a repair, connect `original_clips` and `refined_clips` to separate previews at the source frame rate. Each pair shows the same frames and crop. Pairs are ordered by source start frame as listed in the report. The refined clip shows the raw decode before alignment, color correction and feathering. Where two sampling windows overlap, it uses the raw frame from the window that commits that frame to the video.
+To compare a repair, connect `original_clips` and `refined_clips` to separate previews at the source frame rate. Each pair shows the same frames and crop. Pairs are ordered by source start frame as listed in the report. The refined clip shows the raw decode with the sampled edge, before alignment and compositing. Where two sampling windows overlap, it uses the raw frame from the window that commits that frame to the video.
 
 To save a side-by-side comparison, connect both clips directly to Image Stitch, use zero spacing, then connect Create Video and Save Video. Each pair already has matching dimensions, so Arbor skips the redundant resize on this connection.
 
@@ -245,7 +250,7 @@ ComfyUI's Create Video and ordinary 8-bit previews accept these crops directly. 
 
 For multiple masks, the node stores only the nonempty rectangle of each labelled frame. In bbox mode it keeps just the region geometry. The subject-protection mask and individual alignment masks use one bit per pixel, with row padding. Feather weights keep their original 8-bit values and are compressed losslessly in RAM until needed. Overlapping subjects keep their separate reference assignments and paste order.
 
-`refine_size` sets the base short edge. An elongated crop can use a 448 × 896 canvas at 448, and grouping nearby regions can enlarge the canvas further. The report lists each actual redraw size. Frame count also affects VAE and sampler memory. Setting `group_size` to 0 gives each region its own crop.
+`refine_size` sets the short edge for each independently redrawn region, rounded to the nearest multiple of 32 (half steps round up). At 448, a square crop uses 448 × 448 and an elongated crop can use 448 × 896. The canvas aspect accounts for the whole track. If a region reaches the frame edges and no supported aspect fits, the crop extends the edge colours and pastes back only the visible area. Regions grouped into one crop can use a larger canvas to preserve detail. The report lists each actual redraw size. Frame count also affects VAE and sampler memory. Setting `group_size` to 0 gives each region its own crop.
 
 ## Repair or replace
 Set `denoise` to 1 to use the first supplied sigma in these examples. Starting at 0.7 preserves more of the original detail. Starting near 1 gives the model more freedom to draw what the prompt or picture describes. To replace something, use a model without a refiner LoRA: with one, the object is erased and the surroundings fill the hole. For an object, `paste` set to `bbox` with a larger `grow` leaves room for a different shape.
@@ -255,7 +260,13 @@ Starting near 1, the model keeps a pose only where it can see one. What lies pas
 Name the style in the prompt as well, *live-action* for instance: from 1 the model can't see the style inside the mask, and the default, which only asks for the style to stay as it is, let a live-action face turn into anime. From 0.7 the style is still there to see.
 
 ## Replacing a whole person
-Stay with `paste` on `mask`, with `grow` about 0.06 and `feather` about 0.03. A larger `grow` redraws more of the background, a smaller one cuts into the person: `bbox` repaints the background inside its box, and the box shows. Set `context` to about 2, so the model sees what surrounds the person. The first sigma decides how much of the shot survives: `0.99, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0` swaps the person fully and keeps a little of the pose; 1.0 takes the pose from the picture; 0.97 keeps the size and pose better, but the old hair and clothes can stay; below 0.92 the person stays.
+Stay with `paste` on `mask`, with the default `grow` of 0.10 and `feather` of 0.05. A larger `grow` redraws more of the background, a smaller one cuts into the person: `bbox` repaints the background inside its box, and the box shows. The default adaptive `context` of 2.5 includes the surroundings. With the full six-step Pika schedule and denoise 1.0, the reference can change the face, hair and clothing together. Check the new pose and any object held in the hands during fast movement. Lower starting sigmas preserve more of the original pose and outfit.
+
+Compare the same frame in `refined_clips` and the finished video. If the raw crop already has a larger head or a different hand position, check the reference model and describe the hand holding the prop, the moment it passes in front of the face, and the actual camera movement. If the raw crop shows a complete arm that disappears in the finished frame, inspect the source mask and its growth. Growth follows the size of the tracked region: on a 438-pixel region, 0.05, 0.12 and 0.25 add about 21, 52 and 109 source pixels on each side. A prop that leaves the person mask can remain visible at its old location as the new one moves.
+
+If an expanded single mask reaches an internal crop edge, the denoise weight tapers across the available background outside the tracked box. The sampler can use the source at the crop boundary.
+
+With a subject mask, a subject picture and `denoise` set to 1, include `<Video 1>` in your prompt to give H3 the source movement. Describe the performer's appearance with `<Picture 1>` and the hand movement, timing and framing with `<Video 1>`. For each sampling window the node crops the corresponding source frames, preserves their aspect ratio and pads the edges to a canvas of up to 256 × 256. The sampler receives this native H3 video reference alongside the full-resolution reference picture.
 
 Say what stays the same, not where: a prompt naming a place draws that place in every shot, close-ups included. "In place of the person in this shot, with the same pose, framing and light" works. Add "stands still" if the person should: otherwise the new one may walk out of the mask, and is cut off at its edge. Pick the one object: SAM3 Track to Mask's `object_indices` picks it, since a limit such as `:1` in the SAM3 prompt still tracks others. Reflections are objects of their own and stay as they were. Close-ups come out softer, as a crop larger than `refine_size` is drawn smaller than it was.
 
@@ -265,7 +276,7 @@ Give each subject a SAM3 Track to Mask of its own and connect it to Subject Mask
 ## What is redrawn
 Subject masks take precedence wherever they overlap ordinary masks, including on frames skipped by the size filter. For either kind of track to qualify, the 10th percentile of its bounding-box long edge must be at or below `max_size`. The repair covers its size-eligible frames and any adjacent oversized frames included in a size transition.
 
-With a direct connection from the native SAM3 Track to Mask node and `group_size` set to 0, each selected object uses its own track and crop, even when the masks touch. Enter `5,9` in `object_indices` to repair two hands through one mask input. The report labels the crop for each SAM ID. If a mask-processing node sits between the two nodes, Region Redraw receives its resulting pixels and tracks connected regions.
+With a direct connection from the native SAM3 Track to Mask node and `group_size` set to 0, the report identifies each crop by its SAM ID. Nearby pieces of the same ID share a crop when an occlusion separates them, such as an ear and a face behind a passing hand. The original mask keeps the gap between them before growth and feathering. Enter `5,9` in `object_indices` to redraw two hands separately through one mask input, even when they touch. If a mask-processing node sits between the two nodes, Region Redraw receives its resulting pixels and tracks connected regions.
 
 What is redrawn is drawn anew, not recovered. It can change between seeds.
 """), zh=dict(
@@ -277,23 +288,23 @@ What is redrawn is drawn anew, not recovered. It can change between seeds.
             "images": ("图像", "成片的帧。"),
             "masks": ("蒙版", "按提示词重画的部分，每帧一张蒙版。要分开修复多个跟踪对象，把原生 SAM3 Track to Mask 的输出直接接到这里，在它的 `object_indices` 填入编号（如 `5,9`），并将合并尺寸设为 0。与主体蒙版重叠的部分优先按主体处理。"),
             "subject_masks": ("主体蒙版", "每个主体一张蒙版，按最大尺寸筛选后单独重画。接参考图时按编号配对，未接时使用提示词。与普通蒙版相交时，主体蒙版优先。"),
-            "subject_references": ("主体参考图", "对应编号相同的主体蒙版。提示词里用 `<Picture 1>` 指代它，哪个主体都一样。"),
+            "subject_references": ("主体参考图", "H3 按原生 `max` 参考尺寸编码此图，用于编号相同的主体。节点原样传入你写的提示词，可以用 `<Picture 1>` 指定要参考的特征。大参考图可能增加采样耗时。"),
             "sampler": ("采样器", "接 KSamplerSelect，和自定义采样器一样。测试用的是 `lcm`。"),
             "sigmas": ("Sigmas", "接上游的采样调度。手部修复测试在 Manual Sigmas 中填入完整 Pika 六步序列 `1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0`。"),
-            "denoise": ("降噪", "按步数从输入的 sigmas 末尾取用，与 Split Sigmas Denoise 一致。默认 0.50，接完整 Pika 六步时取后三步（`0.8, 0.571429, 0.333333, 0`）。设为 1 使用接入的全部步数，设为 0 跳过重绘。"),
-            "prompt": ("提示词", "按 H3 格式描述蒙版里的细节。默认提示词适用于人脸、手部和其他主体，要求修复细节跟随原片的外观、动作和画风。接了主体参考图时，`<Picture 1>` 指该主体的参考图。见“提示词怎么写”。"),
+            "denoise": ("降噪", "修脸、修手用默认 0.50，接完整 Pika 六步时取后三步（`0.8, 0.571429, 0.333333, 0`）。替换人物或物体时设为 1.0，使用接入的全部步数。主体参考图沿用你设置的降噪值。设为 0 跳过重绘。"),
+            "prompt": ("提示词", "按 H3 格式描述蒙版里的细节。默认提示词适用于人脸、手部和其他主体，要求修复细节跟随原片的外观、动作和画风。接了主体参考图时，`<Picture 1>` 指该主体的参考图。降噪为 1 时，写入 `<Video 1>` 可使用当前主体的原片裁片作为动作参考。"),
             "seed": ("种子", "噪声种子，默认固定为 0。每个裁切区域会加上自己的偏移。"),
-            "refine_size": ("精修尺寸", "重绘画布的短边，默认 768 像素。增大画布可以给区域分配更多像素，也会增加 VAE 和采样开销。"),
-            "context": ("参考范围", "裁切框相对区域的大小，默认 2.5 倍。调大可让模型看到更多周围画面。"),
+            "refine_size": ("精修尺寸", "单个区域重绘时的画布短边，取最接近的 32 的倍数，默认 480 像素。合并区域时可使用更大的画布。主体靠近画面边缘时也保持原有比例。"),
+            "context": ("参考范围", "裁框相对区域的最大取景倍数，默认 2.5。远景保留所设范围；主体变大时平滑收紧周围背景，优先保留原片细节、蒙版与贴回边缘。"),
             "max_size": ("最大尺寸", "普通蒙版与主体蒙版共用的区域框长边上限，按原片像素计算，默认 480。轨迹长边的第 10 百分位小于或等于上限时入选，尺寸合格的帧按设定的降噪强度修复。接参考图的主体同样适用。"),
             "group_size": ("合并尺寸", "默认 0，每块区域单独裁切。设为正值时，该值限制共用裁切框在原视频中的宽高（像素）。若共用裁切框能节省计算且保留各区域的参考范围与放大倍数，相邻区域就会合并。共用画布最大为 1536 像素。"),
             "paste": ("贴回方式", "`mask` 逐帧跟随选区。外扩为 0 时，羽化和回贴都限于当帧选区，空蒙版帧保留原画面。`bbox` 使用包住该区域的稳定矩形。"),
-            "grow": ("外扩", "按区域尺寸的比例扩张蒙版，默认 0.12。设为 0 时使用原蒙版范围。"),
-            "feather": ("羽化", "贴回边缘的柔和程度，按区域尺寸的比例计算，默认 0.03。"),
+            "grow": ("外扩", "按区域尺寸的比例换算成原片像素，默认 0.10。mask 模式沿轮廓按欧氏距离向外扩张。设为 0 时使用原蒙版范围。"),
+            "feather": ("羽化", "采样时边缘的降噪过渡宽度，按区域尺寸的比例计算，默认 0.05。蒙版外扩为 0 时向内羽化，细窄部位的过渡带会缩短。设为 0 时使用硬采样蒙版。"),
             "temporal_blend": ("时间过渡帧数", "普通蒙版或主体蒙版跨越最大尺寸时，最多借用多少个仍有检测的超限帧逐渐改变重绘强度。默认 8 帧，设为 0 时在尺寸界限处直接停止或恢复修复。")},
     outputs=[("图像", "原分辨率的完整视频，已贴回修复区域。"),
              ("原片段", "从原视频裁出并放大到采样尺寸的画面。每个裁切框一段，顺序与报告一致，首次运行即缓存在 CPU 内存中。"),
-             ("精修片段", "与原片段一一对应的 H3 VAE 解码画面，取自对齐、校色和羽化之前。运行后再接线可以直接读取缓存帧。"),
+             ("精修片段", "与原片段一一对应的 H3 VAE 解码画面，已包含采样生成的边缘过渡，取自对齐和回贴之前。运行后再接线可以直接读取缓存帧。"),
              ("报告", "每块区域一行，列出编号、帧范围、位置、尺寸和处理结果，之后按片段的播放顺序列出各裁切框。")],
     doc="""## 用途
 几十像素宽的脸，模型在 2K 画面里画不出来。多分块、加步数、锐化引导都改变不了这一点：它占的像素还是那么多。这个节点让蒙版里的每块区域都有自己的画布。
@@ -345,7 +356,12 @@ non_diegetic_music: N/A
 ## 原理
 1. 蒙版里每一块独立的区域单独处理。在同一镜头内按位置和大小逐帧跟随，所以只出现两秒的东西，后面的画面不受影响。被遮挡不超过一秒，会重新接上。
 2. 每块区域一个裁切框，框保持不动，区域快到框边时才移动：模型会把移动的框当成镜头在动，周围画面就会抖。推镜时框跟着变大。裁切后放大到 `精修尺寸`，不带引导重画。和 Set Latent Noise Mask 一样，只重画蒙版附近的区域，框里其余部分保持不变，给模型作参照。同一时间挨在一起的区域，在工作量更少时共用一个框，每块区域在画布上和单独处理时一样大。H3 一次只能采样一段视频，每次调用的固定开销和一个小框的采样差不多，所以同尺寸的框会按时间首尾相连，拼成一段视频一起采样：每段都从 VAE 的一个编码块开头，各块单独编码，所以不会互相串。人多时最多能快到约两倍。
-3. 每一帧重画的结果先逐个区域对齐回原片：偏了零点几个像素或几个像素的，挪回原来的位置；画得略大或略小的，缩放回原来的大小。否则重画结果每帧略有偏移或忽大忽小，贴回后区域会相对周围抖动或一缩一放。主体是重新画的，不做对齐。之后缩回原尺寸，羽化贴回。裁切和贴回都按精确的小数位置进行，推镜时变大的裁切框也不会因每帧取整而抖动。
+3. 回贴前，节点将原片和重绘片段按宽高各缩到四分之一，减去局部平均亮度、补偿对比度，再比较蒙版内的结构。合并区域各自判断。如果整窗各区域的均方根差均在 8 位亮度的一级以内，直接保留生成位置。检测到结构变化时，普通区域各自逐帧试算平移和等比缩放。主体会检查整窗。如果边缘校正量或相邻帧的校正量变化超过精修画布短边的 1.25%（精修 480 时为 6 像素），或缩放超过 5%，整窗保留生成位置。长片拆窗时，已接受的主体校正在窗口交界处逐渐收至零。
+4. 启用羽化后，每个视频潜空间格子按其覆盖的像素和原片帧计算平均重绘强度。每一步采样都按这个权重保留部分原片信息，解码得到的精修片段已经带有边缘过渡。回贴使用原裁框的小数坐标，以重绘区域的边界保护周围原片。
+
+远景小脸可以使用设定的完整参考范围。节点比较整条轨迹所需裁框高度的最大值与第 10 百分位。最大值高出 35% 以上时，取景随时间平滑缩放，能兼顾前段远景和持续较久的近景。单个区域的参考范围大于 1.5 时，如果原裁框放大到画布所需的倍率降到 2 倍以下，取景便逐渐收紧。蒙版边缘轻微移动时，裁框中心可在容纳完整贴回边缘的范围内保持稳定。如果主体及其贴回边缘已经超过画布，则保留其可见范围并缩放。最大尺寸按每块原片蒙版的长边筛选。
+
+同一镜头内连续修复的区域，最多可在一个采样窗口中处理 362 帧（按 24 fps 约为 15 秒）。例如，一条 294 帧的人脸轨迹会从头到尾一次采样。更长的轨迹会拆分为多个窗口。窗口越长，采样所需的内存和显存越多。
 
 KSamplerSelect 和 Manual Sigmas 的接法与自定义采样器相同。
 
@@ -354,7 +370,7 @@ KSamplerSelect 和 Manual Sigmas 的接法与自定义采样器相同。
 
 主图像输出保留输入的尺寸和数据类型。float32 的 RGB 帧每像素占 12 字节。节点在首次回贴时分批复制原片，大尺寸 CPU 输出会先请求 ComfyUI 回收可用缓存。内存需要同时容纳输入和输出。
 
-要对比修复效果，可以给“原片段”和“精修片段”各接一个预览，使用原片帧率播放。每对片段使用相同的裁切框和帧范围，按原视频起始帧排序，对应帧号见报告。“精修片段”保留模型刚解码的画面，此时尚未对齐、校色或羽化。长片分窗采样时，重叠帧取实际负责回贴该帧的窗口所生成的原始画面。
+要对比修复效果，可以给“原片段”和“精修片段”各接一个预览，使用原片帧率播放。每对片段使用相同的裁切框和帧范围，按原视频起始帧排序，对应帧号见报告。“精修片段”保留模型刚解码的画面，可以直接查看采样生成的边缘过渡。长片分窗采样时，重叠帧取实际负责回贴该帧的窗口所生成的原始画面。
 
 要保存左右对照视频，可以将两路片段直接接入“图像拼接”，间距设为 0，再接“创建视频”和“保存视频”。同一对裁片尺寸相同，Arbor 执行时会跳过这次重复缩放。
 
@@ -368,7 +384,7 @@ ComfyUI 原生“创建视频”和普通 8 位预览可以直接连接。用 Vi
 
 使用多个蒙版时，每帧的区域标签仅保存非空矩形。使用 bbox 回贴时只保留区域的位置和尺寸。主体保护蒙版和各区域的对齐蒙版每像素使用 1 位，每行末尾按字节补齐。羽化权重保留原有的 8 位数值，在内存中无损压缩，用到时按帧解开。主体重叠时，各自使用原先分配的参考图，按原顺序回贴。
 
-`精修尺寸` 控制基础短边。设为 448 时，细长区域可以使用 448 × 896 的画布，合并相邻区域也可能增大画布。报告列出每个框实际重画的宽高。帧数同样影响 VAE 和采样的显存开销。把 `合并尺寸` 设为 0，可让每块区域独立裁切。
+每个独立重绘区域的画布短边取最接近 `精修尺寸` 的 32 的倍数，正好在两个档位之间时向上取整。设为 448 时，方形区域使用 448 × 448 的画布，细长区域可以使用 448 × 896 的画布。节点根据整段轨迹选择画布比例。触边的区域若仍无法完整容纳，则延展原片边缘颜色，贴回时只覆盖画内可见部分。多个区域合并时，画布可能增大以保留细节。报告列出实际重绘的宽高。帧数也会影响 VAE 和采样器的显存占用。`合并` 设为 0 时，每个区域单独裁切。
 
 ## 修复还是替换
 以下示例将 `降噪` 设为 1，从输入序列的第一个 sigma 开始重绘。从 0.7 开始能保留较多原有细节，从接近 1 开始则给模型更大空间按提示词或图片重画。替换时请用不带精修 LoRA 的模型：带了之后物体只会被抹掉，由周围画面填上。替换物体时，`贴回方式` 用 `bbox` 并调大 `外扩`，能给形状不同的新东西留空间。
@@ -378,7 +394,13 @@ ComfyUI 原生“创建视频”和普通 8 位预览可以直接连接。用 Vi
 提示词里也要写明画风，比如 *live-action*：从 1 开始时，模型看不到蒙版里原来的画风，默认提示词只要求画风不变，结果一张写实的脸变成了动画风格。从 0.7 开始时原来的画风还在，不需要写。
 
 ## 替换整个人
-`贴回方式` 用 `mask`，`外扩` 约 0.06，`羽化` 约 0.03。`外扩` 调大会重画更多背景，调小会切到人物：`bbox` 会连框里的背景一起重画，方框边缘看得出来。`参考范围` 设为 2 左右，让模型看到人物周围的画面。第一个 sigma 决定原镜头留下多少：`0.99, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0` 能完全换掉人物，并保留一点姿势；1.0 的姿势来自参考图；0.97 更能保住大小和姿势，但原来的头发和衣服可能留下；低于 0.92 人物基本不变。
+`贴回方式` 用 `mask`，`外扩` 和 `羽化` 从默认的 0.10 和 0.05 开始。`外扩` 调大会重画更多背景，调小会切到人物：`bbox` 会连框里的背景一起重画，方框边缘看得出来。自适应的 `参考范围` 默认 2.5，让模型看到人物周围的画面。接完整 Pika 六步、降噪设为 1.0 时，参考图可以同时改变脸、发型和服装。快动作中要检查人物姿势和手里拿的道具。降低起始 sigma 会保留更多原来的姿势和衣着。
+
+把「精修片段」与成片停在同一帧。精修片段里头部已经偏大、手已经举错时，先核对参考图使用的底模，再写清哪只手拿道具、何时遮住脸、镜头怎样移动。精修片段里手臂完整、成片里却缺了一截时，再检查原蒙版和外扩。外扩按区域大小换算。区域尺寸为 438 像素时，0.05、0.12、0.25 对应每侧约 21、52、109 个原片像素。道具离开人体选区后，如果新旧位置不同，回贴会把原位置的道具留在画面里。
+
+单个蒙版外扩碰到画面内部的裁框边缘时，节点会在跟踪框外可用的背景范围内，向裁框边缘逐渐降低采样强度，让模型在生成时参考该处的原片。
+
+接上主体蒙版和主体参考图、降噪设为 1，在提示词中写 `<Video 1>`，就能让 H3 参考原动作。用 `<Picture 1>` 指定人物外观，用 `<Video 1>` 指定双手的动作、时机和取景。节点给每个采样窗口裁取对应的原片帧，按比例缩小、补边至不超过 256 × 256，再与 `max` 分辨率的参考图一起送入同一轮采样。
 
 提示词写什么保持不变，不要写地点：写了地点之后，每个镜头（包括特写）都会画成那个地点。"in place of the person in this shot, with the same pose, framing and light" 这样的写法有效。人物不该走动时加上 "stands still"：否则新人物可能走出蒙版，在边缘被切掉。只接要替换的那一个对象：用 SAM3 Track to Mask 的 `object_indices` 选定，因为 SAM3 提示词里的 `:1` 这类限制仍会跟踪到别的对象。倒影是单独的对象，不会跟着改变。特写会比较软，因为比 `精修尺寸` 大的裁切框是缩小后重画的。
 
@@ -388,7 +410,7 @@ ComfyUI 原生“创建视频”和普通 8 位预览可以直接连接。用 Vi
 ## 哪些部分会被重画
 普通蒙版和主体蒙版都先按轨迹筛选。区域框长边的第 10 百分位小于或等于 `最大尺寸` 时入选。修复范围包含尺寸合格的帧，以及尺寸过渡所覆盖的相邻超限帧。两种蒙版重叠时，主体蒙版优先。主体因尺寸超限跳过的部分也不会交给普通蒙版回填。
 
-原生 SAM3 Track to Mask 直连普通蒙版口，且 `合并尺寸` 为 0 时，每个选中的 SAM 对象都沿自己的轨迹单独裁切和重绘，两块蒙版相接时也能分开。在 `object_indices` 填 `5,9` 就能用一根线修两只手，报告会标出各裁切框对应的 SAM 编号。如果中间接了蒙版处理节点，局部重绘会按处理后的像素识别连通区域。
+原生 SAM3 Track to Mask 直连普通蒙版口，且 `合并尺寸` 为 0 时，报告会标出各裁切框对应的 SAM 编号。同一编号的近邻区域被遮挡分开时仍共用一个裁框，例如手扫过脸时露出的耳朵和正脸。两块之间的原始蒙版空隙会保留，之后再按设置外扩和羽化。在 `object_indices` 填 `5,9` 就能用一根线分别重绘两只手，手相接时也按各自编号处理。如果中间接了蒙版处理节点，局部重绘会按处理后的像素识别连通区域。
 
 重画的内容是新画的，不是还原的。不同种子下可能不一样。
 """))

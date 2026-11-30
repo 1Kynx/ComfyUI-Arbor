@@ -65,6 +65,21 @@ def windows_anonymous_frames(shape, dtype, *, reserve_bytes=0):
     return torch.frombuffer(mapping, dtype=dtype, count=count).reshape(shape)
 
 
+def _write_views(block):
+    """Preserve row-major order and bound any copy needed to obtain writable bytes."""
+    if (block.nbytes <= _WRITE_BYTES or block.ndim == 0 or
+            (block.is_contiguous() and not block.is_conj() and not block.is_neg())):
+        yield block
+        return
+    item_bytes = block.nbytes // len(block)
+    if item_bytes <= _WRITE_BYTES:
+        yield from block.split(_WRITE_BYTES // item_bytes)
+    else:
+        # A single colour plane can span an entire video. Descend to frames or rows.
+        for plane in block:
+            yield from _write_views(plane)
+
+
 def mapped_frame_chunks(shape, dtype, make_chunks, directory, *, reserve_bytes=0, check_interrupt=None):
     """Write batches of CPU images to a shared mapping, or return None on a storage failure.
 
@@ -92,14 +107,16 @@ def mapped_frame_chunks(shape, dtype, make_chunks, directory, *, reserve_bytes=0
                     frames += len(block)
                     if frames > shape[0]:
                         raise ValueError("too many frames for temporary image storage")
-                    block = block.detach().resolve_conj().resolve_neg().contiguous()
-                    raw = memoryview(block.view(torch.uint8).numpy()).cast("B")
-                    while raw:
-                        written = file.write(raw[:_WRITE_BYTES])
-                        if not written:
-                            raise OSError("no progress writing the temporary image")
-                        raw = raw[written:]
-                    del block, raw
+                    for part in _write_views(block.detach()):
+                        data = part.resolve_conj().resolve_neg().contiguous().view(-1)
+                        raw = memoryview(data.view(torch.uint8).numpy()).cast("B")
+                        while raw:
+                            written = file.write(raw[:_WRITE_BYTES])
+                            if not written:
+                                raise OSError("no progress writing the temporary image")
+                            raw = raw[written:]
+                        del data, raw, part
+                    del block
             finally:
                 close = getattr(chunks, "close", None)
                 if close is not None:
@@ -109,7 +126,13 @@ def mapped_frame_chunks(shape, dtype, make_chunks, directory, *, reserve_bytes=0
             os.fsync(file.fileno())
             mapping = mmap.mmap(file.fileno(), size, access=mmap.ACCESS_WRITE)
             return torch.frombuffer(mapping, dtype=dtype, count=count).reshape(shape)
-    except (OSError, OverflowError, MemoryError) as exc:
+    except (OSError, OverflowError, MemoryError, RuntimeError) as exc:
+        if isinstance(exc, RuntimeError) and not (
+            isinstance(exc, torch.OutOfMemoryError)
+            or "DefaultCPUAllocator: not enough memory" in str(exc)
+            or "DefaultCPUAllocator: can't allocate memory" in str(exc)
+        ):
+            raise
         log.warning("H3 Region Redraw: temporary image storage unavailable in %s (%s)", directory, exc)
         return None
 

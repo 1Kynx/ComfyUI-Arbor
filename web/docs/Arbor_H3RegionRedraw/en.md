@@ -17,21 +17,21 @@ Repair masked details in a finished video, including faces, hands and objects. Y
 - **subject_masks** · *MASK × N, optional, grows as you connect*  
   One mask per subject. Each is filtered by max_size and redrawn separately using the reference of the same number, or the prompt when no reference is connected. Subject masks take precedence over ordinary masks.
 - **subject_references** · *IMAGE × N, optional, grows as you connect*  
-  The picture for the subject mask of the same number. The prompt calls it `<Picture 1>`, whichever subject it is.
+  H3 encodes each picture with its native `max` reference size for the matching subject. The node passes your prompt as written. Use `<Picture 1>` to describe how the subject should use that picture. Larger references can increase sampling time.
 - **sampler** · *SAMPLER*  
   From KSamplerSelect, as on a custom sampler. Tested with `lcm`.
 - **sigmas** · *SIGMAS*  
   Connect an upstream schedule. The hand repair used the full six-step Pika schedule in Manual Sigmas: `1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0`.
 - **prompt** · *STRING*  
-  Describe the masked detail in H3's prompt format. The default follows the source appearance, motion and style for faces, hands and other subjects. With a subject reference, `<Picture 1>` is that subject's picture. See Writing the prompt.
+  Describe the masked detail in H3's prompt format. The default follows the source appearance, motion and style for faces, hands and other subjects. With a subject reference, `<Picture 1>` is that subject's picture. At denoise 1, include `<Video 1>` to use the same subject's source crop as a motion reference.
 - **seed** · *INT*  
   Noise seed, fixed at 0 by default. Each crop adds its own offset.
 - **denoise** · *FLOAT*  
-  Fraction of the input steps to run, counting from the end as in Split Sigmas Denoise. The default 0.50 takes the last three steps of the six-step Pika schedule (`0.8, 0.571429, 0.333333, 0`). Use 1 to run the entire connected schedule or 0 to skip the redraw.
+  For face or hand repair, the default 0.50 uses the last three steps of a six-step Pika schedule (`0.8, 0.571429, 0.333333, 0`). For person or object replacement, set 1.0 to use the full connected schedule. A reference image uses the strength you set. Set 0 to skip the redraw.
 - **refine_size** · *INT*  
-  Short edge of the redraw canvas in pixels. The default is 768. Larger canvases give the region more pixels and increase VAE and sampling cost.
+  Short edge of the redraw canvas for one region, rounded to the nearest multiple of 32. The default is 480 pixels. A shared crop can use a larger canvas. The subject keeps its aspect ratio at frame edges.
 - **context** · *FLOAT*  
-  Crop size relative to the region, default 2.5. Increase it to show more of the surrounding image.
+  Maximum crop size relative to the region, default 2.5. A small region keeps the requested context. As it grows, the crop smoothly trims background to fit the redraw canvas while retaining the mask and its blend edge.
 - **max_size** · *INT*  
   Long-edge limit in source pixels for both ordinary and subject masks, default 480. A track qualifies when its 10th percentile is at or below the limit. Eligible frames use the selected denoise strength, including for subjects with a reference picture.
 - **group_size** · *INT*  
@@ -39,9 +39,9 @@ Repair masked details in a finished video, including faces, hands and objects. Y
 - **paste** · *COMBO (mask · bbox)*  
   `mask` follows the selection on each source frame. With zero mask growth, feathering stays inside the selection and an empty frame gets no repair. `bbox` uses a steady rectangle around the region.
 - **grow** · *FLOAT*  
-  Mask expansion as a fraction of the region size. The default is 0.12. Set to 0 to use the original mask boundary.
+  Expansion in source pixels, relative to the region size. The default is 0.10. In mask mode it follows the contour at a uniform Euclidean distance. Set to 0 to use the original mask boundary.
 - **feather** · *FLOAT*  
-  Softness of the pasted edge, as a share of the region's size. The default is 0.03.
+  Width of the denoise transition during sampling, relative to the region size. The default is 0.05. At zero mask growth the fade runs inward and shortens on thin features. Set to 0 for a hard sampling mask.
 - **temporal_blend** · *INT, optional*  
   Maximum number of tracked frames above max_size to use for a transition at a size crossing. The default is 8. Set to 0 to stop the repair at the size limit. Applies to ordinary and subject masks.
 
@@ -52,7 +52,7 @@ Repair masked details in a finished video, including faces, hands and objects. Y
 - **original_clips** · *IMAGE ×N*  
   One source clip per crop at the sampling size, in report order. Cached in CPU memory on the first run.
 - **refined_clips** · *IMAGE ×N*  
-  The matching crops straight from the H3 VAE decoder, before alignment, color correction or feathering. Connect after a run to read the cached frames.
+  The matching crops straight from the H3 VAE decoder, with the sampled edge, before alignment and compositing. Connect after a run to read the cached frames.
 - **report** · *STRING*  
   One line per region with its number, frames, position, size and repair status, followed by the crops in playback order.
 
@@ -106,7 +106,12 @@ Write in English, as the guide does. Text that shows on screen goes in double qu
 ## How it works
 1. Every separate piece of a mask is a region. Each is followed from frame to frame by where it is and how large, within a shot, so something that is there for two seconds costs nothing afterwards. A region hidden for up to a second is picked up again.
 2. Each region gets a crop that holds still, and moves only when the region would near its edge: the model takes a moving crop for a moving camera, and shakes what surrounds the region. It grows with the region in a push-in. The crop is enlarged to `refine_size` and redrawn without a guide. Only the area around the mask is redrawn, as with Set Latent Noise Mask: the rest of the crop stays and gives the model something to match. Regions that are on screen together and near each other share a crop when that is less work, each as large on its canvas as it would be alone. H3 samples one video at a time and every call costs about as much as a small crop does, so crops of one canvas are put one after another into one video, cut to cut, and sampled together: each starts on a clip of the VAE, which encodes clips apart, so none leaks into the next. In a crowd this is up to about twice as quick.
-3. Each redrawn frame is first laid back over the original, region by region: moved by the fraction of a pixel or the few pixels it came out off, and brought back to its size if it came out a little larger or smaller. A redraw that drifts or breathes a little from frame to frame would otherwise make its region shake or pulse against what is around it. Subjects are drawn anew and are not moved. Then the result is shrunk and feathered back in. Crops are cut and pasted at their exact, fractional place, so a crop that grows in a push-in does not shake by each frame's rounding either.
+3. Before pasting, the node compares source and generated detail at quarter resolution and compensates for smooth lighting and contrast changes. If the masked RMS difference stays within one 8-bit brightness level throughout the window, the redraw keeps its generated geometry. Each region in a shared crop is checked separately. A window with a structural change uses the usual per-frame translation and uniform-scale fit for each ordinary region. For a subject, an edge correction or adjacent change above 1.25% of the canvas short edge (6 pixels at 480), or a scale change above 5%, keeps the generated geometry throughout the window. Accepted subject corrections ease to zero at sampling-window boundaries.
+4. With feather enabled, every sampling step receives the mean edit strength within each video latent cell and its source frames. Partially covered cells retain some of the source latent as the model draws. The decoded crop already contains the transition. Compositing at the original fractional crop coordinates uses the footprint of the edit to protect surrounding pixels.
+
+With adaptive context, a distant face can use the full requested surroundings. The node compares the largest requested crop height with the 10th percentile across the track. If the largest exceeds it by more than 35%, the crop changes size smoothly, including when a long close-up follows a wide view. When a single region needs less than 2× enlargement, a context value above 1.5 gradually tightens toward a closer view. The crop centre has room to stay still as the mask edge moves. If the region and its blend edge already exceed the canvas, the crop keeps their visible extent and scales it to fit. The maximum-size filter measures the long edge of each source mask.
+
+A continuous region within one shot stays in a single sampling window for up to 362 frames (about 15 seconds at 24 fps). A 294-frame track is sampled end to end. Longer tracks are split into windows. Longer windows require more memory during sampling.
 
 Connect KSamplerSelect and Manual Sigmas as you would on a custom sampler.
 
@@ -115,7 +120,7 @@ A 768p shot of 243 frames with 22 crops and two steps took 268 s at `refine_size
 
 The main IMAGE output keeps the input dimensions and dtype. A float32 RGB frame takes 12 bytes per pixel. The node requests reusable memory from ComfyUI and copies the original frames in batches at the first paste. Both input and output need to fit.
 
-To compare a repair, connect `original_clips` and `refined_clips` to separate previews at the source frame rate. Each pair shows the same frames and crop. Pairs are ordered by source start frame as listed in the report. The refined clip shows the raw decode before alignment, color correction and feathering. Where two sampling windows overlap, it uses the raw frame from the window that commits that frame to the video.
+To compare a repair, connect `original_clips` and `refined_clips` to separate previews at the source frame rate. Each pair shows the same frames and crop. Pairs are ordered by source start frame as listed in the report. The refined clip shows the raw decode with the sampled edge, before alignment and compositing. Where two sampling windows overlap, it uses the raw frame from the window that commits that frame to the video.
 
 To save a side-by-side comparison, connect both clips directly to Image Stitch, use zero spacing, then connect Create Video and Save Video. Each pair already has matching dimensions, so Arbor skips the redundant resize on this connection.
 
@@ -129,7 +134,7 @@ ComfyUI's Create Video and ordinary 8-bit previews accept these crops directly. 
 
 For multiple masks, the node stores only the nonempty rectangle of each labelled frame. In bbox mode it keeps just the region geometry. The subject-protection mask and individual alignment masks use one bit per pixel, with row padding. Feather weights keep their original 8-bit values and are compressed losslessly in RAM until needed. Overlapping subjects keep their separate reference assignments and paste order.
 
-`refine_size` sets the base short edge. An elongated crop can use a 448 × 896 canvas at 448, and grouping nearby regions can enlarge the canvas further. The report lists each actual redraw size. Frame count also affects VAE and sampler memory. Setting `group_size` to 0 gives each region its own crop.
+`refine_size` sets the short edge for each independently redrawn region, rounded to the nearest multiple of 32 (half steps round up). At 448, a square crop uses 448 × 448 and an elongated crop can use 448 × 896. The canvas aspect accounts for the whole track. If a region reaches the frame edges and no supported aspect fits, the crop extends the edge colours and pastes back only the visible area. Regions grouped into one crop can use a larger canvas to preserve detail. The report lists each actual redraw size. Frame count also affects VAE and sampler memory. Setting `group_size` to 0 gives each region its own crop.
 
 ## Repair or replace
 Set `denoise` to 1 to use the first supplied sigma in these examples. Starting at 0.7 preserves more of the original detail. Starting near 1 gives the model more freedom to draw what the prompt or picture describes. To replace something, use a model without a refiner LoRA: with one, the object is erased and the surroundings fill the hole. For an object, `paste` set to `bbox` with a larger `grow` leaves room for a different shape.
@@ -139,7 +144,13 @@ Starting near 1, the model keeps a pose only where it can see one. What lies pas
 Name the style in the prompt as well, *live-action* for instance: from 1 the model can't see the style inside the mask, and the default, which only asks for the style to stay as it is, let a live-action face turn into anime. From 0.7 the style is still there to see.
 
 ## Replacing a whole person
-Stay with `paste` on `mask`, with `grow` about 0.06 and `feather` about 0.03. A larger `grow` redraws more of the background, a smaller one cuts into the person: `bbox` repaints the background inside its box, and the box shows. Set `context` to about 2, so the model sees what surrounds the person. The first sigma decides how much of the shot survives: `0.99, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0` swaps the person fully and keeps a little of the pose; 1.0 takes the pose from the picture; 0.97 keeps the size and pose better, but the old hair and clothes can stay; below 0.92 the person stays.
+Stay with `paste` on `mask`, with the default `grow` of 0.10 and `feather` of 0.05. A larger `grow` redraws more of the background, a smaller one cuts into the person: `bbox` repaints the background inside its box, and the box shows. The default adaptive `context` of 2.5 includes the surroundings. With the full six-step Pika schedule and denoise 1.0, the reference can change the face, hair and clothing together. Check the new pose and any object held in the hands during fast movement. Lower starting sigmas preserve more of the original pose and outfit.
+
+Compare the same frame in `refined_clips` and the finished video. If the raw crop already has a larger head or a different hand position, check the reference model and describe the hand holding the prop, the moment it passes in front of the face, and the actual camera movement. If the raw crop shows a complete arm that disappears in the finished frame, inspect the source mask and its growth. Growth follows the size of the tracked region: on a 438-pixel region, 0.05, 0.12 and 0.25 add about 21, 52 and 109 source pixels on each side. A prop that leaves the person mask can remain visible at its old location as the new one moves.
+
+If an expanded single mask reaches an internal crop edge, the denoise weight tapers across the available background outside the tracked box. The sampler can use the source at the crop boundary.
+
+With a subject mask, a subject picture and `denoise` set to 1, include `<Video 1>` in your prompt to give H3 the source movement. Describe the performer's appearance with `<Picture 1>` and the hand movement, timing and framing with `<Video 1>`. For each sampling window the node crops the corresponding source frames, preserves their aspect ratio and pads the edges to a canvas of up to 256 × 256. The sampler receives this native H3 video reference alongside the full-resolution reference picture.
 
 Say what stays the same, not where: a prompt naming a place draws that place in every shot, close-ups included. "In place of the person in this shot, with the same pose, framing and light" works. Add "stands still" if the person should: otherwise the new one may walk out of the mask, and is cut off at its edge. Pick the one object: SAM3 Track to Mask's `object_indices` picks it, since a limit such as `:1` in the SAM3 prompt still tracks others. Reflections are objects of their own and stay as they were. Close-ups come out softer, as a crop larger than `refine_size` is drawn smaller than it was.
 
@@ -149,6 +160,6 @@ Give each subject a SAM3 Track to Mask of its own and connect it to Subject Mask
 ## What is redrawn
 Subject masks take precedence wherever they overlap ordinary masks, including on frames skipped by the size filter. For either kind of track to qualify, the 10th percentile of its bounding-box long edge must be at or below `max_size`. The repair covers its size-eligible frames and any adjacent oversized frames included in a size transition.
 
-With a direct connection from the native SAM3 Track to Mask node and `group_size` set to 0, each selected object uses its own track and crop, even when the masks touch. Enter `5,9` in `object_indices` to repair two hands through one mask input. The report labels the crop for each SAM ID. If a mask-processing node sits between the two nodes, Region Redraw receives its resulting pixels and tracks connected regions.
+With a direct connection from the native SAM3 Track to Mask node and `group_size` set to 0, the report identifies each crop by its SAM ID. Nearby pieces of the same ID share a crop when an occlusion separates them, such as an ear and a face behind a passing hand. The original mask keeps the gap between them before growth and feathering. Enter `5,9` in `object_indices` to redraw two hands separately through one mask input, even when they touch. If a mask-processing node sits between the two nodes, Region Redraw receives its resulting pixels and tracks connected regions.
 
 What is redrawn is drawn anew, not recovered. It can change between seeds.

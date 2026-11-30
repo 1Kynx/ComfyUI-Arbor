@@ -1,6 +1,6 @@
 import { app } from "../../scripts/app.js";
 
-const removedWidgets = new Set(["compare", "motion_inbetweens"]);
+const removedWidgets = new Set(["compare", "motion_inbetweens", "subject_align"]);
 const cropWidgets = ["refine_size", "context", "max_size", "group_size", "paste", "grow", "feather"];
 
 function moveReportLast(graph) {
@@ -33,7 +33,12 @@ function restoreWidgets(data, widgets) {
   const named = { ...data.widgets_values_named };
   for (const name of removedWidgets) delete named[name];
   if (data.widgets_values_named) data.widgets_values_named = named;
-  if (data.outputs?.[1]?.name === "original_clips" || !Array.isArray(values) || !values.length) return;
+  if (!Array.isArray(values) || !values.length) return;
+  if (data.outputs?.[1]?.name === "original_clips") {
+    // In the four-output layout the retired alignment toggle followed the integer temporal_blend.
+    if (typeof values.at(-1) === "boolean") data.widgets_values = values.slice(0, -1);
+    return;
+  }
 
   const denoiseFirst = typeof values[0] === "number" || (values[0] == null && typeof values[1] === "string");
   // In the prompt-first layout compare and the experimental motion control both followed temporal_blend.

@@ -32,7 +32,7 @@ def _selection(inputs):
         if not isinstance(indices, str):
             return {}
         ids = selected_object_ids(indices)
-        if ids is not None and len(ids) < 2:
+        if ids == ():
             return {}
     return {"_sam3_track": inputs["track_data"], "_sam3_indices": indices}
 
@@ -57,8 +57,8 @@ def with_sam_tracks(payload):
             source = prompt.get(link[0], {})
             if isinstance(source, dict) and source.get("class_type") == "SAM3_TrackToMask":
                 extra = _selection(source.get("inputs"))
-        # Saved API prompts can carry stale SAM links and an old connection-dependent cache key.
-        old = {k: inputs[k] for k in ("_sam3_track", "_sam3_indices", "_clip_outputs") if k in inputs}
+        # Saved API prompts can carry stale SAM links, cache flags and the retired alignment control.
+        old = {k: inputs[k] for k in ("_sam3_track", "_sam3_indices", "_clip_outputs", "subject_align") if k in inputs}
         if old == extra:
             continue
         if updated is None:
