@@ -52,7 +52,7 @@ MAX_CANVAS = 1536               # longest canvas edge a shared crop may grow to,
 GROUP_SAVING = 0.15             # faces share a crop only if that saves at least this share of the work
 CONTEXT = 2.5                   # default crop size relative to the tracked region
 GROW = 0.10                     # mask dilation as a fraction of the region size
-FEATHER = 0.05                  # edge softness as a fraction of the region size
+FEATHER = 0.10                  # edge softness as a fraction of the region size
 TEMPORAL_BLEND = 8              # extra source frames on the oversized side of a size cutoff
 CHUNK = 24                      # crops prepared per round, to be put together into a few videos
 REEL_TOKENS = 24000             # crops of one canvas are sampled as one video of up to this many tokens
@@ -931,6 +931,7 @@ class Crop:
     edge_tapers: dict | None = None  # internal crop edges reached by a reference replacement's spatial feather
     native_spatial: bool = False  # spatial feather is applied in the sampler
     sampling_weights: BlendWeights | None = None  # includes any per-region denoise gains
+    image_weights: BlendWeights | None = None  # Gaussian alpha on the decoded image, at the same feather setting
 
     @property
     def subject(self) -> int:
@@ -1050,7 +1051,8 @@ def _grow_outline(mask: torch.Tensor, radius: float, *, rectangle=False) -> torc
 @gpu_first
 def paste_mask(group: list[Run], frames: list[int], pos: dict, height: int, width: int, paste: str = "mask",
                grow: float = GROW, feather: float = FEATHER, keep: torch.Tensor | PackedMask | None = None, *,
-               quantized: bool = False, compress: bool = False, mask_scales=None, edge_tapers=None, device):
+               quantized: bool = False, compress: bool = False, mask_scales=None, edge_tapers=None,
+               legacy_image=False, device):
     """[frames, h, w] blend weights on the largest crop's grid: the group's faces, grown over the head and feathered, away
     from keep. "mask" follows the mask's outline; "bbox" is a steady box that ignores it."""
     steady = [steady_boxes(r) for r in group] if paste == "bbox" else []
@@ -1102,7 +1104,14 @@ def paste_mask(group: list[Run], frames: list[int], pos: dict, height: int, widt
     tail, written = None, 0
     for i, j in stretches(keys, at_once(*grid)):
         gh, gw, sigma, radius, active_boxes = keys[i]
-        if paste == "mask" and grow == 0 and sigma:
+        if legacy_image:
+            masks = torch.stack([cut_mask(f) for f in frames[i:j]])[:, None].to(device, torch.float32)
+            w = _dilate(masks, 2 * int(radius) + 1, binary=True)
+            if sigma:
+                w = _gaussian(w, sigma)
+                if paste == "mask" and grow == 0:
+                    w *= masks
+        elif paste == "mask" and grow == 0 and sigma:
             w = torch.stack([_inner_feather(cut_mask(f), sigma) for f in frames[i:j]])[:, None].to(device)
         else:
             masks = [cut_mask(f) for f in frames[i:j]]
@@ -1592,7 +1601,7 @@ def _match_edge_colour(blended, original, generated, opacity, feather):
 @gpu_first
 def _blend(old: torch.Tensor, new: torch.Tensor, weight: torch.Tensor, shift: torch.Tensor, box, cover, *,
            support: torch.Tensor | None = None,
-           spatial_weight=None, edge_tapers=(), match_colour=True,
+           spatial_weight=None, image_weight=None, edge_tapers=(), match_colour=True,
            device) -> torch.Tensor:
     """The pasted patch of frames whose crop lies in one place: old [n, h, w, c] under the pixels `cover` (ax, ay, bx,
     by), with the canvas new [n, H, W, c] read at each pixel's own centre inside the fractional box, by weight
@@ -1628,6 +1637,11 @@ def _blend(old: torch.Tensor, new: torch.Tensor, weight: torch.Tensor, shift: to
     if edge_tapers:
         _taper_background_join(blended, original, n, box, cover, edge_tapers)
     blended.clamp_(0, 1)
+    if image_weight is not None:
+        # Apply the RGB feather after colour correction and clipping, on the final pixel grid.
+        alpha = image_weight[:, None].to(device, torch.float32, non_blocking=upload) / 255
+        alpha = F.grid_sample(alpha, inverse, mode="bilinear", padding_mode="zeros", align_corners=False).movedim(1, -1)
+        blended = torch.lerp(original.float(), blended, alpha)
     return torch.where(w == 0, original, blended.to(original.dtype))
 
 
@@ -1719,6 +1733,7 @@ def paste_crop(images: torch.Tensor, crop: Crop, drawn: torch.Tensor, first: int
         tapers = ([crop.edge_tapers.get(f, ()) for f in frames[i:j]]
                   if crop.edge_tapers and not crop.native_spatial else ())
         old[:] = _blend(old, drawn[i:j], weights, shift, box, cover, support=support, spatial_weight=spatial_weight,
+                        image_weight=crop.image_weights[weight_span] if crop.image_weights is not None else None,
                         edge_tapers=tapers, match_colour=not crop.native_spatial).to(old)
 
 
@@ -1783,7 +1798,7 @@ class Clip(NamedTuple):
     cond: list | Callable[[], list]  # a stock H3 motion window finishes its VAE encodes before loading Qwen
     seed: int
     temporal: tuple = ()  # per-region (packed spatial support or None for the whole mask, frame gains)
-    isolate: bool = False  # a reference subject entering or leaving its own track
+    isolate: bool = False  # sample this window with its own timeline and seed
     spatial: BlendWeights | None = None  # source-grid denoise strengths, including locked context frames
 
 
@@ -1876,8 +1891,6 @@ def reels(clips: list[Clip], clip_length) -> list[list[int]]:
     out, open_ = [], {}
     for i, clip in enumerate(clips):
         if clip.isolate:
-            # Subject anchors must stay with their own track even when two runs share the
-            # same reference conditioning. Ordinary repairs can still share the existing reel.
             out.append([i])
             continue
         h, w = clip.pixels.shape[1:3]
@@ -1977,9 +1990,9 @@ def _decoded_crops(vae, sampled, lengths, clip_length, tokens, encode_time, samp
 def redraw_batch(model, vae, clips: list[Clip], sampler, sigmas: torch.Tensor, progress=None, *, stream=False):
     """Encode source crops, sample inside their latent masks, then decode in crop order.
 
-    Compatible crops share a video to amortize H3's cost per call. Subject anchors and motion
-    references stay with their own track. Stage the source encodes before sampling and defer
-    decoding until all videos in this batch have been sampled, to avoid repeated model swaps.
+    In grouped mode, compatible crops can share a video. Isolated windows keep their own
+    timeline and noise. Stage the source encodes before sampling and defer decoding until
+    all videos in this batch have been sampled, to avoid repeated model swaps.
     progress(crops) receives the number of crops in the current video after each step.
     """
     from comfy.nested_tensor import NestedTensor
@@ -2088,6 +2101,9 @@ def cut(images: torch.Tensor, crop: Crop, start: int, count: int, paste: str, gr
                               compress=True, mask_scales=crop.mask_scales,
                               edge_tapers=crop.edge_tapers if crop.native_spatial else None)
         crop.weights = weights(crop.group)
+        if feather > 0:
+            crop.image_weights = paste_mask(crop.group, crop.frames, crop.pos, *images.shape[1:3], paste, grow,
+                                            feather, keep, compress=True, legacy_image=True)
         if crop.native_spatial:
             crop.sampling_weights = crop.weights
             if crop.native_transition and len(crop.group) == 1:
@@ -2316,6 +2332,7 @@ def refine(images: torch.Tensor, crops: list[Crop], redraw, paste: str = "mask",
         if job.start + len(new) == len(job.crop.frames):
             job.crop.weights = None
             job.crop.sampling_weights = None
+            job.crop.image_weights = None
             job.crop.paste_weights = None
             job.crop.parts.clear()
 
@@ -2625,7 +2642,8 @@ class H3RegionRedraw(IO.ComfyNode):
                           tooltip="Maximum tracked long edge in source pixels for both region and subject masks, "
                                   "including subjects with reference images. A short transition can extend past this limit."),
              IO.Int.Input("group_size", default=GROUP_SIZE, min=0, max=2048, step=32,
-                          tooltip="Maximum shared crop size in source pixels. Set to 0 for a crop per region. "
+                          tooltip="Maximum shared crop size in source pixels. At 0, each region has its own crop "
+                                  "and each crop window is sampled independently. "
                                   "A direct SAM3 Track to Mask connection then keeps selected object IDs apart."),
              IO.Combo.Input("paste", options=["mask", "bbox"], default="mask",
                             tooltip="Mask follows each frame's selection. At zero growth, only selected source pixels "
@@ -2633,8 +2651,8 @@ class H3RegionRedraw(IO.ComfyNode):
              IO.Float.Input("grow", default=GROW, min=0.0, max=1.0, step=0.01,
                             tooltip="How far the redrawn area reaches past the mask, as a share of the region's size"),
              IO.Float.Input("feather", default=FEATHER, min=0.0, max=0.5, step=0.01,
-                            tooltip="Width of the denoise transition during sampling, as a share of the region size. "
-                                    "At zero growth the mask feathers inward. Set 0 for a hard sampling mask."),
+                            tooltip="Width of both the sampling transition and the final Gaussian blend with the source, "
+                                    "relative to the region size. Set 0 to turn off both feathers."),
              IO.Int.Input("temporal_blend", optional=True, default=TEMPORAL_BLEND, min=0, max=32, step=1,
                           tooltip="Extra tracked frames on the oversized side of a max_size crossing. H3 eases the "
                                   "repair over these existing frames for region and subject masks. 0 cuts at the size limit.")],
@@ -2755,6 +2773,9 @@ class H3RegionRedraw(IO.ComfyNode):
                     run.labels = None
                 condition = conds.get((job.crop.subject, reference_canvas or job.crop.shape), positive)
                 item, before = boundary_clip(job, images, shots, temporal_blend, condition, seed + job.crop.number)
+                if group_size == 0:
+                    # A preceding crop changes H3's temporal context and the noise at this window's first frame.
+                    item = item._replace(isolate=True)
                 if job.crop.subject in motion_subjects:
                     make_condition = functools.partial(motion_condition, job, before, len(item.pixels))
                     item = item._replace(cond=make_condition if reference_canvas is not None else make_condition())

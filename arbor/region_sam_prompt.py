@@ -57,8 +57,9 @@ def with_sam_tracks(payload):
             source = prompt.get(link[0], {})
             if isinstance(source, dict) and source.get("class_type") == "SAM3_TrackToMask":
                 extra = _selection(source.get("inputs"))
-        # Saved API prompts can carry stale SAM links, cache flags and the retired alignment control.
-        old = {k: inputs[k] for k in ("_sam3_track", "_sam3_indices", "_clip_outputs", "subject_align") if k in inputs}
+        # Remove obsolete controls and links before ComfyUI schedules their upstream nodes.
+        old = {k: inputs[k] for k in ("_sam3_track", "_sam3_indices", "_clip_outputs", "subject_align", "image_feather")
+               if k in inputs}
         if old == extra:
             continue
         if updated is None:

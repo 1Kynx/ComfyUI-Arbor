@@ -1611,7 +1611,7 @@
       },
       "seed": {
         "name": "seed",
-        "tooltip": "Noise seed, fixed at 0 by default. Each crop adds its own offset."
+        "tooltip": "Noise seed, fixed at 0 by default. Each crop adds an offset based on its processing order. When several crops share a sampling pass, it uses the first crop's seed."
       },
       "denoise": {
         "name": "denoise",
@@ -1631,7 +1631,7 @@
       },
       "group_size": {
         "name": "group_size",
-        "tooltip": "The default 0 gives each region its own crop. A positive value limits the width and height of a shared crop in source pixels. Nearby regions share a crop when it saves work and preserves their context and enlargement. The shared canvas is limited to 1536 pixels."
+        "tooltip": "At the default 0, H3 samples each crop window independently. A positive value limits the width and height of a shared crop in source pixels. Nearby regions can share a canvas of up to 1536 pixels, and compatible crop windows can share a sampling pass."
       },
       "paste": {
         "name": "paste",
@@ -1643,7 +1643,7 @@
       },
       "feather": {
         "name": "feather",
-        "tooltip": "Width of the denoise transition during sampling, relative to the region size. The default is 0.05. At zero mask growth the fade runs inward and shortens on thin features. Set to 0 for a hard sampling mask."
+        "tooltip": "Controls both the denoise transition during sampling and the Gaussian blend with the source after decoding. The width is relative to the region size and defaults to 0.10. At zero mask growth both transitions stay inside the mask. Set to 0 to turn off both feathers."
       },
       "temporal_blend": {
         "name": "temporal_blend",

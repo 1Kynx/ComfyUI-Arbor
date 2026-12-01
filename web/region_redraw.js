@@ -1,6 +1,6 @@
 import { app } from "../../scripts/app.js";
 
-const removedWidgets = new Set(["compare", "motion_inbetweens", "subject_align"]);
+const removedWidgets = new Set(["compare", "motion_inbetweens", "subject_align", "image_feather"]);
 const cropWidgets = ["refine_size", "context", "max_size", "group_size", "paste", "grow", "feather"];
 
 function moveReportLast(graph) {
@@ -37,6 +37,12 @@ function restoreWidgets(data, widgets) {
   if (data.outputs?.[1]?.name === "original_clips") {
     // In the four-output layout the retired alignment toggle followed the integer temporal_blend.
     if (typeof values.at(-1) === "boolean") data.widgets_values = values.slice(0, -1);
+    else {
+      // The separate image feather was appended after temporal_blend.
+      const count = widgets.filter(w => w.serialize !== false).length;
+      if (count && values.length === count + 1 && typeof values.at(-1) === "number")
+        data.widgets_values = values.slice(0, -1);
+    }
     return;
   }
 
