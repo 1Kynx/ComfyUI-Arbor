@@ -1633,6 +1633,10 @@
         "name": "group_size",
         "tooltip": "At the default 0, H3 samples each crop window independently. A positive value limits the width and height of a shared crop in source pixels. Nearby regions can share a canvas of up to 1536 pixels, and compatible crop windows can share a sampling pass."
       },
+      "min_frames": {
+        "name": "min_frames",
+        "tooltip": "Skip sections with this many tracked frames or fewer after size filtering and its transition. Each region is counted separately before crops are grouped or split into sampling windows. Missing detections do not count. The range is 0–362 frames. The default of 5 skips sections of 1–5 frames. Set 0 to disable the length filter."
+      },
       "paste": {
         "name": "paste",
         "tooltip": "`mask` follows the selection on each source frame. With zero mask growth, feathering stays inside the selection and an empty frame gets no repair. `bbox` uses a steady rectangle around the region."

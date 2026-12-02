@@ -35,11 +35,29 @@ function restoreWidgets(data, widgets) {
   if (data.widgets_values_named) data.widgets_values_named = named;
   if (!Array.isArray(values) || !values.length) return;
   if (data.outputs?.[1]?.name === "original_clips") {
+    const controls = widgets.filter(w => w.serialize !== false);
+    const minPort = data.inputs?.findIndex(i => i.name === "min_frames") ?? -1;
+    const currentOrder = data.properties?.arbor_min_frames_after_group_size || (minPort >= 2 &&
+      data.inputs[minPort - 2].name === "max_size" && data.inputs[minPort - 1].name === "group_size" &&
+      data.inputs[minPort + 1]?.name === "paste");
+    if (!currentOrder && controls.some(w => w.name === "min_frames")) {
+      const order = ["prompt", "seed", "control_after_generate", "denoise", ...cropWidgets, "temporal_blend"];
+      if (typeof values[2] !== "string") order.splice(2, 1);
+      // The first version with min_frames stored it before max_size. In a positional
+      // save without input sockets the mask/bbox combo shifts one place to its right.
+      if (minPort >= 0 || Object.hasOwn(named, "min_frames") || ["mask", "bbox"].includes(values[order.indexOf("paste") + 1])) {
+        order.splice(order.indexOf("max_size"), 0, "min_frames");
+      }
+      const saved = Object.fromEntries(order.slice(0, values.length).map((name, i) => [name, values[i]]));
+      Object.assign(saved, named);
+      data.widgets_values = controls.map(w => saved[w.name] ?? w.value);
+      return;
+    }
     // In the four-output layout the retired alignment toggle followed the integer temporal_blend.
     if (typeof values.at(-1) === "boolean") data.widgets_values = values.slice(0, -1);
     else {
       // The separate image feather was appended after temporal_blend.
-      const count = widgets.filter(w => w.serialize !== false).length;
+      const count = controls.length;
       if (count && values.length === count + 1 && typeof values.at(-1) === "number")
         data.widgets_values = values.slice(0, -1);
     }
@@ -65,8 +83,7 @@ app.registerExtension({
   },
   beforeRegisterNodeDef(nodeType, nodeData) {
     if (nodeData.name !== "Arbor_H3RegionRedraw") return;
-    // ComfyUI places the listed ports first, then the remaining controls in declaration order.
-    // Vue uses those slot indices to place the growing groups among the widget rows.
+    // Nodes 2.0 places growing sockets among widget rows by their input slot indices.
     nodeData.input_order = {
       required: ["images", "model", "clip", "vae", "sampler", "sigmas"],
       optional: ["masks", "subject_masks", "subject_references"],
@@ -83,7 +100,27 @@ app.registerExtension({
         });
       }
       restoreWidgets(data, this.widgets);
-      return configure.call(this, data, ...args);
+      const result = configure.call(this, data, ...args);
+      // Older workflows could save a frame threshold above the current upper limit.
+      const frames = this.widgets.find(w => w.name === "min_frames");
+      if (frames && frames.value > frames.options?.max) frames.value = frames.options.max;
+      return result;
     };
+  },
+  nodeCreated(node) {
+    if (node.comfyClass !== "Arbor_H3RegionRedraw") return;
+    // Older frontends may save only positional values for widgets, without socket names.
+    node.properties.arbor_min_frames_after_group_size = true;
+    // ComfyUI appends optional controls after required ones. Move only this control,
+    // with its connectable input, before any saved values or links are restored.
+    for (const fields of [node.widgets, node.inputs]) {
+      const min = fields.findIndex(field => field.name === "min_frames");
+      const paste = fields.findIndex(field => field.name === "paste");
+      const target = min < paste ? paste - 1 : paste;
+      if (min >= 0 && paste >= 0 && min !== target) {
+        const [frames] = fields.splice(min, 1);
+        fields.splice(target, 0, frames);
+      }
+    }
   },
 });

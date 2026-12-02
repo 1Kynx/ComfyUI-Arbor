@@ -38,7 +38,8 @@ log = logging.getLogger("Arbor")
 MAX_RATIO = 2.0                 # the longest a crop gets, either way
 SQUARE_WITHIN = 1.4             # a crop this close to square is square: a lone face is
 MAX_FRAMES = 362                # longest trained H3 window at 24 fps (17 * 21 + 5)
-MIN_FRAMES = 5                  # a shorter run is a blip in the mask
+MIN_SHOT_FRAMES = 5             # minimum spacing between detected shot cuts
+MIN_FRAMES = 5                  # skip a sampled region section with this many tracked frames or fewer
 MIN_SIDE = 8                    # a smaller piece of mask (px) is not a face
 SAME_SHOT = 0.5                 # frames this alike are one shot however much the light changed. Cuts measure under 0.3
 LABEL_SHORT = 720               # masks are split into faces at about this short edge
@@ -410,7 +411,7 @@ def shot_starts(frames: torch.Tensor) -> list[int]:
     block_limit = max(0.04, 6 * float(block_change.median()))
     candidates = ~cuts & (alike < SAME_SHOT) & (block_change > block_limit) & (block_alike < SAME_SHOT)
     for last in candidates.nonzero().flatten().tolist():
-        first, after = last + 1 - MIN_FRAMES, last + MIN_FRAMES
+        first, after = last + 1 - MIN_SHOT_FRAMES, last + MIN_SHOT_FRAMES
         if first < 0 or after >= len(frames) or cuts[first:after].any():
             continue
         # Preserve existing cut positions. A brief flash returns to the same composition across this interval.
@@ -420,7 +421,7 @@ def shot_starts(frames: torch.Tensor) -> list[int]:
         cuts[last] = edge_alike[0] < SAME_SHOT
     starts = [0]
     for i in cuts.nonzero().flatten().tolist():
-        if i + 1 - starts[-1] >= MIN_FRAMES:
+        if i + 1 - starts[-1] >= MIN_SHOT_FRAMES:
             starts.append(i + 1)
     return starts
 
@@ -532,7 +533,7 @@ def _inside(a, b) -> float:
     return max(w, 0) * max(h, 0) / max((a[2] - a[0]) * (a[3] - a[1]), 1e-6)
 
 
-def link_regions(regions: dict, shots: list[int]) -> list[Run]:
+def link_regions(regions: dict, shots: list[int], *, min_frames: int = MIN_FRAMES) -> list[Run]:
     """Follow the pieces from frame to frame within each shot. A merged mask can't say where one face ends, so faces
     that touch come and go as one piece: whatever overlaps stays in one run, or a face would change mid-shot as its crop
     changed. Apart from that, a face is found again by where it is and how large, even after being hidden for a moment.
@@ -580,13 +581,13 @@ def link_regions(regions: dict, shots: list[int]) -> list[Run]:
                 runs.append(best)
             best.add(f, box, [part])
             active[id(best)] = best, f
-    runs = sorted((r for r in runs if len(r.boxes) >= MIN_FRAMES), key=lambda r: r.first)
+    runs = sorted((r for r in runs if len(r.boxes) > min_frames), key=lambda r: r.first)
     for i, r in enumerate(runs):
         r.number = i + 1
     return runs
 
 
-def report(runs: list[Run], max_size: int) -> str:
+def report(runs: list[Run], max_size: int, *, selection_status: str = "") -> str:
     rows = []
     for r in runs:
         name = f"subject {r.subject}" if r.subject else f"region {r.number}"
@@ -598,7 +599,7 @@ def report(runs: list[Run], max_size: int) -> str:
         elif any(_side(box) > max_size for box in r.boxes.values()):
             status = "redraw size-selected sections (see crops below)"
         cx, cy = _middle(r)
-        rows.append(f"{name}: frames {r.first}-{r.last}, at {round(cx)}, {round(cy)}, {round(r.size)} px, {status}")
+        rows.append(f"{name}: frames {r.first}-{r.last}, at {round(cx)}, {round(cy)}, {round(r.size)} px, {selection_status or status}")
     return "\n".join(rows) or "nothing in the masks"
 
 
@@ -2554,14 +2555,14 @@ def release_before_paste(model, vae, output_bytes):
             unload(patcher, unload_additional_models=False)
 
 
-def select_regions(subjects, masks, height, width, shots, max_size, paste="mask", *, temporal_blend=TEMPORAL_BLEND,
+def select_regions(subjects, masks, height, width, shots, max_size, paste="mask", *, min_frames=MIN_FRAMES, temporal_blend=TEMPORAL_BLEND,
                    sam_masks: dict[int, SAMObjectMask] | None = None):
     """Keep label grids only for regions that will be redrawn."""
     runs, keep = [], None
     label_mode = "cropped" if paste == "mask" else "none"
     for i, m in sorted(subjects.items()):
         labels, regions = split_regions(m, height, width, subject=True, label_mode=label_mode)
-        for r in link_regions(regions, shots):
+        for r in link_regions(regions, shots, min_frames=0):
             r.labels, r.subject = labels, i
             runs.append(r)
     ordinary = sam_masks if sam_masks is not None else ({None: masks} if masks is not None else {})
@@ -2582,12 +2583,23 @@ def select_regions(subjects, masks, height, width, shots, max_size, paste="mask"
         # pieces like a subject mask; only pixels that SAM actually selected are relabelled.
         labels, regions = split_regions(mask, height, width, subject=sam_id is not None, exclude=keep,
                                         label_mode=label_mode)
-        for r in link_regions(regions, shots):
+        for r in link_regions(regions, shots, min_frames=0):
             number += 1
             r.number, r.labels, r.sam_id = number, labels, sam_id
             runs.append(r)
-    chosen = [piece for run in runs for piece in size_filtered_runs(run, max_size, temporal_blend)]
-    return chosen, keep if any(not r.subject for r in chosen) else None, report(runs, max_size)
+    chosen, rows = [], []
+    for run in runs:
+        pieces = size_filtered_runs(run, max_size, temporal_blend)
+        kept = [p for p in pieces if len(p.boxes) > min_frames]
+        chosen.extend(kept)
+        status = ""
+        if len(kept) < len(pieces):
+            status = "redraw qualifying sections" if kept else "skipped by min_frames"
+        rows.append(report([run], max_size, selection_status=status))
+        for p in pieces:
+            if len(p.boxes) <= min_frames:
+                rows.append(f"  skipped frames {p.first}-{p.last}: {len(p.boxes)} tracked frames <= min_frames {min_frames}")
+    return chosen, keep if any(not r.subject for r in chosen) else None, "\n".join(rows) or "nothing in the masks"
 
 
 def separate_sam_masks(group_size, track_data, indices, frames):
@@ -2645,6 +2657,9 @@ class H3RegionRedraw(IO.ComfyNode):
                           tooltip="Maximum shared crop size in source pixels. At 0, each region has its own crop "
                                   "and each crop window is sampled independently. "
                                   "A direct SAM3 Track to Mask connection then keeps selected object IDs apart."),
+             IO.Int.Input("min_frames", optional=True, default=MIN_FRAMES, min=0, max=MAX_FRAMES, step=1,
+                          tooltip="Skip a region section with this many tracked frames or fewer after size filtering. "
+                                  "0 allows sections of any length."),
              IO.Combo.Input("paste", options=["mask", "bbox"], default="mask",
                             tooltip="Mask follows each frame's selection. At zero growth, only selected source pixels "
                                     "are pasted. Bbox uses a steady rectangle around the region."),
@@ -2676,7 +2691,7 @@ class H3RegionRedraw(IO.ComfyNode):
     @classmethod
     def execute(cls, model, vae, clip, images, sampler, sigmas, denoise, prompt, seed, refine_size, context, max_size,
                 group_size, paste, grow, feather, compare=None, masks=None, subject_masks=None,
-                subject_references=None, temporal_blend=TEMPORAL_BLEND, *, _sam3_track=None, _sam3_indices="",
+                subject_references=None, temporal_blend=TEMPORAL_BLEND, *, min_frames=MIN_FRAMES, _sam3_track=None, _sam3_indices="",
                 **legacy_inputs) -> IO.NodeOutput:
         # ComfyUI forwards linked inputs from older API prompts even after removal from the schema.
         from comfy.model_management import throw_exception_if_processing_interrupted
@@ -2699,7 +2714,7 @@ class H3RegionRedraw(IO.ComfyNode):
                 raise ValueError(f"Region Redraw: {n} frames, but {m.shape[0]} masks")
         shots = shot_starts(images)
         chosen, keep, text = select_regions(subjects, masks, height, width, shots, max_size, paste,
-                                            temporal_blend=temporal_blend, sam_masks=sam_masks)
+                                            min_frames=min_frames, temporal_blend=temporal_blend, sam_masks=sam_masks)
         for i in sorted(set(refs) - set(subjects)):
             text += f"\nsubject reference {i} has no subject mask, so it was not used"
         log.info("H3 Region Redraw: shots start at %s\n%s", shots, text)
