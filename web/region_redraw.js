@@ -1,6 +1,6 @@
 import { app } from "../../scripts/app.js";
 
-const removedWidgets = new Set(["compare", "motion_inbetweens", "subject_align", "image_feather"]);
+const removedWidgets = new Set(["compare", "motion_inbetweens", "subject_align"]);
 const cropWidgets = ["refine_size", "context", "max_size", "group_size", "paste", "grow", "feather"];
 
 function moveReportLast(graph) {
@@ -29,51 +29,39 @@ function moveReportLast(graph) {
 }
 
 function restoreWidgets(data, widgets) {
-  const values = data.widgets_values;
-  const named = { ...data.widgets_values_named };
+  const positional = Array.isArray(data.widgets_values);
+  const values = positional ? data.widgets_values : [];
+  const named = { ...(positional ? {} : data.widgets_values), ...data.widgets_values_named };
   for (const name of removedWidgets) delete named[name];
-  if (data.widgets_values_named) data.widgets_values_named = named;
-  if (!Array.isArray(values) || !values.length) return;
-  if (data.outputs?.[1]?.name === "original_clips") {
-    const controls = widgets.filter(w => w.serialize !== false);
-    const minPort = data.inputs?.findIndex(i => i.name === "min_frames") ?? -1;
-    const currentOrder = data.properties?.arbor_min_frames_after_group_size || (minPort >= 2 &&
-      data.inputs[minPort - 2].name === "max_size" && data.inputs[minPort - 1].name === "group_size" &&
-      data.inputs[minPort + 1]?.name === "paste");
-    if (!currentOrder && controls.some(w => w.name === "min_frames")) {
-      const order = ["prompt", "seed", "control_after_generate", "denoise", ...cropWidgets, "temporal_blend"];
-      if (typeof values[2] !== "string") order.splice(2, 1);
-      // The first version with min_frames stored it before max_size. In a positional
-      // save without input sockets the mask/bbox combo shifts one place to its right.
-      if (minPort >= 0 || Object.hasOwn(named, "min_frames") || ["mask", "bbox"].includes(values[order.indexOf("paste") + 1])) {
-        order.splice(order.indexOf("max_size"), 0, "min_frames");
-      }
-      const saved = Object.fromEntries(order.slice(0, values.length).map((name, i) => [name, values[i]]));
-      Object.assign(saved, named);
-      data.widgets_values = controls.map(w => saved[w.name] ?? w.value);
-      return;
-    }
-    // In the four-output layout the retired alignment toggle followed the integer temporal_blend.
-    if (typeof values.at(-1) === "boolean") data.widgets_values = values.slice(0, -1);
-    else {
-      // The separate image feather was appended after temporal_blend.
-      const count = controls.length;
-      if (count && values.length === count + 1 && typeof values.at(-1) === "number")
-        data.widgets_values = values.slice(0, -1);
-    }
-    return;
-  }
-
   const denoiseFirst = typeof values[0] === "number" || (values[0] == null && typeof values[1] === "string");
-  // In the prompt-first layout compare and the experimental motion control both followed temporal_blend.
   const order = denoiseFirst
     ? ["denoise", "prompt", "seed", "control_after_generate", ...cropWidgets, "compare", "temporal_blend"]
     : ["prompt", "seed", "control_after_generate", "denoise", ...cropWidgets, "temporal_blend"];
   const controlIndex = order.indexOf("control_after_generate");
   if (typeof values[controlIndex] !== "string") order.splice(controlIndex, 1);
-  const byName = Object.fromEntries(order.slice(0, values.length).map((name, i) => [name, values[i]]));
-  Object.assign(byName, named);
-  data.widgets_values = widgets.filter(w => w.serialize !== false).map(w => byName[w.name] ?? w.value);
+  // Some compact workflow exports omit outputs as well as input sockets.
+  if (data.outputs?.[1]?.name === "original_clips" || (!data.outputs?.length && !denoiseFirst)) {
+    const minPort = data.inputs?.findIndex(i => i.name === "min_frames") ?? -1;
+    const newOrder = data.properties?.arbor_min_frames_after_group_size || (minPort >= 2 &&
+      data.inputs[minPort - 2].name === "max_size" && data.inputs[minPort - 1].name === "group_size" &&
+      data.inputs[minPort + 1]?.name === "paste");
+    // In a positional save the mask/bbox combo moves right by one when min_frames is present.
+    if (newOrder || minPort >= 0 || Object.hasOwn(named, "min_frames") || ["mask", "bbox"].includes(values[order.indexOf("paste") + 1])) {
+      order.splice(order.indexOf(newOrder ? "paste" : "max_size"), 0, "min_frames");
+    }
+    // Both independent-feather layouts append it after temporal_blend. A boolean in the
+    // same position is an older alignment switch and must never become an opacity.
+    if (values.length === order.length + 1 && typeof values.at(-1) === "number") order.push("image_feather");
+  }
+  const saved = Object.fromEntries(order.slice(0, values.length).map((name, i) => [name, values[i]]));
+  Object.assign(saved, named);
+  // Sparse older saves could omit controls that still had their former defaults.
+  saved.grow ??= .10;
+  saved.feather ??= .10;
+  // Absent on single-feather workflows. Keep following the sampling control, even if wired.
+  saved.image_feather ??= -1;
+  if (data.widgets_values_named) data.widgets_values_named = { ...named, image_feather: saved.image_feather };
+  data.widgets_values = widgets.filter(w => w.serialize !== false).map(w => saved[w.name] ?? w.value);
 }
 
 app.registerExtension({

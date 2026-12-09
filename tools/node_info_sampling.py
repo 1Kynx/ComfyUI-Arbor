@@ -166,8 +166,9 @@ node("Arbor_H3RegionRedraw", en=dict(
             "group_size": "At the default 0, H3 samples each crop window independently. A positive value limits the width and height of a shared crop in source pixels. Nearby regions can share a canvas of up to 1536 pixels, and compatible crop windows can share a sampling pass.",
             "min_frames": "Skip sections with this many tracked frames or fewer after size filtering and its transition. Each region is counted separately before crops are grouped or split into sampling windows. Missing detections do not count. The range is 0–362 frames. The default of 5 skips sections of 1–5 frames. Set 0 to disable the length filter.",
             "paste": "`mask` follows the selection on each source frame. With zero mask growth, feathering stays inside the selection and an empty frame gets no repair. `bbox` uses a steady rectangle around the region.",
-            "grow": "Expansion in source pixels, relative to the region size. The default is 0.10. In mask mode it follows the contour at a uniform Euclidean distance. Set to 0 to use the original mask boundary.",
-            "feather": "Controls both the denoise transition during sampling and the Gaussian blend with the source after decoding. The width is relative to the region size and defaults to 0.10. At zero mask growth both transitions stay inside the mask. Set to 0 to turn off both feathers.",
+            "grow": "Expands the outline used for sampling and pasting, even when both feather values are 0. Measured as a fraction of region size in source pixels. New nodes default to 0.15. In mask mode the outline grows by a uniform Euclidean distance.",
+            "feather": ("sampling feather", "Width of the denoise transition around the sampling mask, as a fraction of region size. New nodes default to 0 for hard sampling. A higher value softens the transition in the decoded crop."),
+            "image_feather": ("paste feather", "Width of the blend back into the original pixels, measured inward from the grown outline as a fraction of region size. New nodes default to 0.05. Set 0 for a hard paste edge or -1 to follow sampling feather."),
             "temporal_blend": "Maximum number of tracked frames above max_size to use for a transition at a size crossing. The default is 8. Set to 0 to stop the repair at the size limit. Applies to ordinary and subject masks."},
     outputs=["The video with the regions redrawn and pasted back at the source resolution.",
              "One source clip per crop at the sampling size, in report order. Cached in CPU memory on the first run.",
@@ -224,7 +225,10 @@ Write in English, as the guide does. Text that shows on screen goes in double qu
 1. Every separate piece of a mask is a region. Each is followed from frame to frame by where it is and how large, within a shot, so something that is there for two seconds costs nothing afterwards. A region hidden for up to a second is picked up again.
 2. Each region gets a crop that holds still, and moves only when the region would near its edge: the model takes a moving crop for a moving camera, and shakes what surrounds the region. It grows with the region in a push-in. The crop is enlarged to `refine_size` and redrawn without a guide. Only the area around the mask is redrawn, as with Set Latent Noise Mask: the rest of the crop stays and gives the model something to match. At `group_size` 0, each crop window has its own H3 sampling pass. A positive value lets nearby regions visible at the same time share a crop when that saves work and preserves their context and enlargement. H3 can also place compatible crop windows end to end in one sampling pass. This saves calls, but one region's frames can influence another's redraw.
 3. Before pasting, the node compares source and generated detail at quarter resolution and compensates for smooth lighting and contrast changes. If the masked RMS difference stays within one 8-bit brightness level throughout the window, the redraw keeps its generated geometry. Each region in a shared crop is checked separately. A window with a structural change uses the usual per-frame translation and uniform-scale fit for each ordinary region. For a subject, an edge correction or adjacent change above 1.25% of the canvas short edge (6 pixels at 480), or a scale change above 5%, keeps the generated geometry throughout the window. Accepted subject corrections ease to zero at sampling-window boundaries.
-4. With feather enabled, every sampling step receives the mean edit strength within each video latent cell and its source frames. Partially covered cells retain some of the source latent as the model draws. The decoded crop already contains this transition. When the crop is pasted back at its original coordinates, the same feather value sets the Gaussian blend with the source pixels.
+4. Growth sets the outline for sampling and the outer limit of the paste. With sampling feather enabled, each video latent cell uses the average edit strength of the pixels and frames it covers. Each sampling step can then retain some source detail near that edge. The decoded result is visible in `refined_clips`.
+5. After alignment, paste feather blends the decoded pixels with the source inside the grown outline. A width of 0 pastes to that outline with a hard edge. To see the effect of this control, inspect the full `images` output. Workflows saved with a single feather control use -1 for paste feather so the two widths stay linked.
+
+In `mask` mode, sampling feather extends inward when `grow` is 0 and its Gaussian transition can extend across the grown outline when `grow` is positive, while paste feather always extends inward. With both widths at 0, the hard sampling mask selects whole latent cells and resampling the paste mask at fractional source coordinates can still give edge pixels partial opacity.
 
 With adaptive context, a distant face can use the full requested surroundings. The node compares the largest requested crop height with the 10th percentile across the track. If the largest exceeds it by more than 35%, the crop changes size smoothly, including when a long close-up follows a wide view. When a single region needs less than 2× enlargement, a context value above 1.5 gradually tightens toward a closer view. The crop centre has room to stay still as the mask edge moves. If the region and its blend edge already exceed the canvas, the crop keeps their visible extent and scales it to fit. The maximum-size filter measures the long edge of each source mask.
 
@@ -256,12 +260,12 @@ For multiple masks, the node stores only the nonempty rectangle of each labelled
 ## Repair or replace
 Set `denoise` to 1 to use the first supplied sigma in these examples. Starting at 0.7 preserves more of the original detail. Starting near 1 gives the model more freedom to draw what the prompt or picture describes. To replace something, use a model without a refiner LoRA: with one, the object is erased and the surroundings fill the hole. For an object, `paste` set to `bbox` with a larger `grow` leaves room for a different shape.
 
-Starting near 1, the model keeps a pose only where it can see one. What lies past the mask is all it has to go on, so set `grow` to 0, `feather` to about 0.03 and `context` to 1.5 or 2. In a test with `grow` set to 0.35, a head looking down in profile came back facing the camera. With `grow` 0 it kept its angle and followed the original movement, and was a third quicker. Even 0.06 lost much of that, and more `feather` or a `context` of 1.2 did too.
+Starting near 1, the model keeps a pose only where it can see one. Set `grow` to 0, sampling and paste feather to about 0.03 and `context` to 1.5 or 2. In a test with `grow` set to 0.35, a head looking down in profile came back facing the camera. With `grow` 0 it kept its angle and followed the original movement, and was a third quicker. Even 0.06 lost much of that, and more sampling feather or a `context` of 1.2 did too.
 
 Name the style in the prompt as well, *live-action* for instance: from 1 the model can't see the style inside the mask, and the default, which only asks for the style to stay as it is, let a live-action face turn into anime. From 0.7 the style is still there to see.
 
 ## Replacing a whole person
-Stay with `paste` on `mask`, with `grow` and `feather` both at their default of 0.10. A larger `grow` redraws more of the background, a smaller one cuts into the person: `bbox` repaints the background inside its box, and the box shows. The default adaptive `context` of 2.5 includes the surroundings. With the full six-step Pika schedule and denoise 1.0, the reference can change the face, hair and clothing together. Check the new pose and any object held in the hands during fast movement. Lower starting sigmas preserve more of the original pose and outfit.
+For whole-person replacement, start with `paste` on `mask` and set growth and both feather widths to 0.10. A larger `grow` redraws more of the background, a smaller one cuts into the person: `bbox` repaints the background inside its box, and the box shows. The default adaptive `context` of 2.5 includes the surroundings. With the full six-step Pika schedule and denoise 1.0, the reference can change the face, hair and clothing together. Check the new pose and any object held in the hands during fast movement. Lower starting sigmas preserve more of the original pose and outfit.
 
 Compare the same frame in `refined_clips` and the finished video. If the raw crop already has a larger head or a different hand position, check the reference model and describe the hand holding the prop, the moment it passes in front of the face, and the actual camera movement. If the raw crop shows a complete arm that disappears in the finished frame, inspect the source mask and its growth. Growth follows the size of the tracked region: on a 438-pixel region, 0.05, 0.12 and 0.25 add about 21, 52 and 109 source pixels on each side. A prop that leaves the person mask can remain visible at its old location as the new one moves.
 
@@ -301,8 +305,9 @@ What is redrawn is drawn anew, not recovered. It can change between seeds.
             "group_size": ("合并尺寸", "默认 0，H3 对每个裁片的每个时间窗口单独采样。设为正值时，该值限制共用裁切框在原视频中的宽高（像素）。相邻区域可共用最大 1536 像素的画布，条件兼容的裁片也可拼成一段视频一起采样。"),
             "min_frames": ("最小帧数", "尺寸筛选和时间过渡后，逐个区域统计片段中有检测的帧数。帧数小于或等于此值时跳过采样。可设为 0–362 帧，默认 5，跳过 1–5 帧的片段。设为 0 可关闭帧数过滤。区域合并、采样分窗和补帧均不增加计数。"),
             "paste": ("贴回方式", "`mask` 逐帧跟随选区。外扩为 0 时，羽化和回贴都限于当帧选区，空蒙版帧保留原画面。`bbox` 使用包住该区域的稳定矩形。"),
-            "grow": ("外扩", "按区域尺寸的比例换算成原片像素，默认 0.10。mask 模式沿轮廓按欧氏距离向外扩张。设为 0 时使用原蒙版范围。"),
-            "feather": ("羽化", "同时控制采样时的边缘降噪过渡和解码后与原画混合的高斯羽化。宽度按区域尺寸的比例计算，默认 0.10。蒙版外扩为 0 时，两层过渡都限于选区内。设为 0 时关闭两层羽化。"),
+            "grow": ("外扩", "同时扩大采样和贴回使用的轮廓，两项羽化都为 0 时仍生效。按区域尺寸的比例换算为原片像素，新节点默认 0.15。mask 模式沿轮廓按欧氏距离向外扩张。"),
+            "feather": ("采样羽化", "控制采样蒙版边缘的降噪过渡宽度，按区域尺寸的比例计算。新节点默认 0，使用硬边采样蒙版。调大后可在精修片段中看到更柔和的过渡。"),
+            "image_feather": ("贴回羽化", "从外扩后的轮廓向内混合精修画面和原片。宽度按区域尺寸的比例计算，新节点默认 0.05。设为 0 使用硬边贴回，设为 -1 跟随采样羽化。"),
             "temporal_blend": ("时间过渡帧数", "普通蒙版或主体蒙版跨越最大尺寸时，最多借用多少个仍有检测的超限帧逐渐改变重绘强度。默认 8 帧，设为 0 时在尺寸界限处直接停止或恢复修复。")},
     outputs=[("图像", "原分辨率的完整视频，已贴回修复区域。"),
              ("原片段", "从原视频裁出并放大到采样尺寸的画面。每个裁切框一段，顺序与报告一致，首次运行即缓存在 CPU 内存中。"),
@@ -359,7 +364,10 @@ non_diegetic_music: N/A
 1. 蒙版里每一块独立的区域单独处理。在同一镜头内按位置和大小逐帧跟随，所以只出现两秒的东西，后面的画面不受影响。被遮挡不超过一秒，会重新接上。
 2. 每块区域一个裁切框，框保持不动，区域快到框边时才移动：模型会把移动的框当成镜头在动，周围画面就会抖。推镜时框跟着变大。裁切后放大到 `精修尺寸`，不带引导重画。和 Set Latent Noise Mask 一样，只重画蒙版附近的区域，框里其余部分保持不变，给模型作参照。`合并尺寸` 为 0 时，H3 对每个裁片的每个时间窗口单独采样。设为正值时，同时出现的相邻区域可以共用裁切框，前提是能节省计算并保留各自的参考范围与放大倍数。H3 还可以把条件兼容的裁片首尾相接，一次采样。这样能减少调用次数，前后裁片的画面也可能相互影响。
 3. 回贴前，节点将原片和重绘片段按宽高各缩到四分之一，减去局部平均亮度、补偿对比度，再比较蒙版内的结构。合并区域各自判断。如果整窗各区域的均方根差均在 8 位亮度的一级以内，直接保留生成位置。检测到结构变化时，普通区域各自逐帧试算平移和等比缩放。主体会检查整窗。如果边缘校正量或相邻帧的校正量变化超过精修画布短边的 1.25%（精修 480 时为 6 像素），或缩放超过 5%，整窗保留生成位置。长片拆窗时，已接受的主体校正在窗口交界处逐渐收至零。
-4. 启用羽化后，每个视频潜空间格子按其覆盖的像素和原片帧计算平均重绘强度。每一步采样都按这个权重保留部分原片信息，解码得到的精修片段已经带有边缘过渡。裁片按原裁框的小数坐标贴回时，同一个羽化值控制边缘与原片像素的高斯混合。
+4. 外扩先确定采样使用的轮廓和贴回的外边界。开启采样羽化后，每个视频潜空间格子按其覆盖的像素和原片帧计算平均重绘强度。每一步采样按该权重在边缘保留部分原片信息，可在「精修片段」查看解码结果。
+5. 对齐裁片后，贴回羽化从外扩后的轮廓向内混合精修画面与原片。设为 0 时直接贴到外扩边界。请在最终的「图像」输出查看贴回效果。旧工作流只有一项羽化时，贴回羽化会设为 -1，随采样羽化联动。
+
+在 `mask` 模式下，外扩为 0 时采样羽化向内过渡，外扩大于 0 时采样的高斯过渡可以跨过外扩边界，贴回羽化始终向内过渡。两项羽化都为 0 时，硬边采样以潜空间单元为单位，贴回蒙版按原片的亚像素坐标重采样，个别边缘像素仍可能只有部分不透明度。
 
 远景小脸可以使用设定的完整参考范围。节点比较整条轨迹所需裁框高度的最大值与第 10 百分位。最大值高出 35% 以上时，取景随时间平滑缩放，能兼顾前段远景和持续较久的近景。单个区域的参考范围大于 1.5 时，如果原裁框放大到画布所需的倍率降到 2 倍以下，取景便逐渐收紧。蒙版边缘轻微移动时，裁框中心可在容纳完整贴回边缘的范围内保持稳定。如果主体及其贴回边缘已经超过画布，则保留其可见范围并缩放。最大尺寸按每块原片蒙版的长边筛选。
 
@@ -391,12 +399,12 @@ ComfyUI 原生“创建视频”和普通 8 位预览可以直接连接。用 Vi
 ## 修复还是替换
 以下示例将 `降噪` 设为 1，从输入序列的第一个 sigma 开始重绘。从 0.7 开始能保留较多原有细节，从接近 1 开始则给模型更大空间按提示词或图片重画。替换时请用不带精修 LoRA 的模型：带了之后物体只会被抹掉，由周围画面填上。替换物体时，`贴回方式` 用 `bbox` 并调大 `外扩`，能给形状不同的新东西留空间。
 
-起点接近 1 时，模型只能从看得到的地方判断姿势：蒙版外面的部分是唯一的依据，所以 `外扩` 设为 0，`羽化` 约 0.03，`参考范围` 1.5 或 2。一次测试将 `外扩` 设为 0.35，一个低头的侧脸被重画成了正对镜头。设为 0 时保住了原来的角度和动作，还快了三分之一。外扩即使只有 0.06 也会丢掉大部分效果，加大 `羽化` 或把 `参考范围` 降到 1.2 也一样。
+起点接近 1 时，模型只能从蒙版外看得见的部分判断姿势。可把 `外扩` 设为 0，两项羽化设为约 0.03，`参考范围` 设为 1.5 或 2。一次测试将 `外扩` 设为 0.35，一个低头的侧脸被重画成了正对镜头。设为 0 时保住了原来的角度和动作，还快了三分之一。外扩即使只有 0.06 也会丢掉大部分效果，加大采样羽化或把 `参考范围` 降到 1.2 也一样。
 
 提示词里也要写明画风，比如 *live-action*：从 1 开始时，模型看不到蒙版里原来的画风，默认提示词只要求画风不变，结果一张写实的脸变成了动画风格。从 0.7 开始时原来的画风还在，不需要写。
 
 ## 替换整个人
-`贴回方式` 用 `mask`，`外扩` 和 `羽化` 均从默认值 0.10 开始。`外扩` 调大会重画更多背景，调小会切到人物：`bbox` 会连框里的背景一起重画，方框边缘看得出来。自适应的 `参考范围` 默认 2.5，让模型看到人物周围的画面。接完整 Pika 六步、降噪设为 1.0 时，参考图可以同时改变脸、发型和服装。快动作中要检查人物姿势和手里拿的道具。降低起始 sigma 会保留更多原来的姿势和衣着。
+替换整个人物时，`贴回方式` 用 `mask`，可先把 `外扩` 和两项羽化都设为 0.10。`外扩` 调大会重画更多背景，调小会切到人物。`bbox` 会连框里的背景一起重画，方框边缘看得出来。自适应的 `参考范围` 默认 2.5，让模型看到人物周围的画面。接完整 Pika 六步、降噪设为 1.0 时，参考图可以同时改变脸、发型和服装。快动作中要检查人物姿势和手里拿的道具。降低起始 sigma 会保留更多原来的姿势和衣着。
 
 把「精修片段」与成片停在同一帧。精修片段里头部已经偏大、手已经举错时，先核对参考图使用的底模，再写清哪只手拿道具、何时遮住脸、镜头怎样移动。精修片段里手臂完整、成片里却缺了一截时，再检查原蒙版和外扩。外扩按区域大小换算。区域尺寸为 438 像素时，0.05、0.12、0.25 对应每侧约 21、52、109 个原片像素。道具离开人体选区后，如果新旧位置不同，回贴会把原位置的道具留在画面里。
 

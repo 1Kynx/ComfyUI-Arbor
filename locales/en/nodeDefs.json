@@ -1643,15 +1643,19 @@
       },
       "grow": {
         "name": "grow",
-        "tooltip": "Expansion in source pixels, relative to the region size. The default is 0.10. In mask mode it follows the contour at a uniform Euclidean distance. Set to 0 to use the original mask boundary."
+        "tooltip": "Expands the outline used for sampling and pasting, even when both feather values are 0. Measured as a fraction of region size in source pixels. New nodes default to 0.15. In mask mode the outline grows by a uniform Euclidean distance."
       },
       "feather": {
-        "name": "feather",
-        "tooltip": "Controls both the denoise transition during sampling and the Gaussian blend with the source after decoding. The width is relative to the region size and defaults to 0.10. At zero mask growth both transitions stay inside the mask. Set to 0 to turn off both feathers."
+        "name": "sampling feather",
+        "tooltip": "Width of the denoise transition around the sampling mask, as a fraction of region size. New nodes default to 0 for hard sampling. A higher value softens the transition in the decoded crop."
       },
       "temporal_blend": {
         "name": "temporal_blend",
         "tooltip": "Maximum number of tracked frames above max_size to use for a transition at a size crossing. The default is 8. Set to 0 to stop the repair at the size limit. Applies to ordinary and subject masks."
+      },
+      "image_feather": {
+        "name": "paste feather",
+        "tooltip": "Width of the blend back into the original pixels, measured inward from the grown outline as a fraction of region size. New nodes default to 0.05. Set 0 for a hard paste edge or -1 to follow sampling feather."
       }
     },
     "outputs": {

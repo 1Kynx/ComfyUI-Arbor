@@ -58,7 +58,7 @@ def with_sam_tracks(payload):
             if isinstance(source, dict) and source.get("class_type") == "SAM3_TrackToMask":
                 extra = _selection(source.get("inputs"))
         # Remove obsolete controls and links before ComfyUI schedules their upstream nodes.
-        old = {k: inputs[k] for k in ("_sam3_track", "_sam3_indices", "_clip_outputs", "subject_align", "image_feather")
+        old = {k: inputs[k] for k in ("_sam3_track", "_sam3_indices", "_clip_outputs", "subject_align")
                if k in inputs}
         if old == extra:
             continue
