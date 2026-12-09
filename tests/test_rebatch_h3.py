@@ -1,6 +1,6 @@
 r"""CPU regression tests for H3 Rebatch. No model weights needed.
 
-    python_embeded\python.exe tools\test_rebatch_h3.py <path-to-ComfyUI>
+    python_embeded\python.exe tests\test_rebatch_h3.py <path-to-ComfyUI>
 """
 
 import asyncio

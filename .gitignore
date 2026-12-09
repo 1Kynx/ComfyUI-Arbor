@@ -1,3 +1,6 @@
 __pycache__/
 *.pyc
-/tests/
+/tests/*
+!/tests/test_h3_windows.py
+!/tests/test_rebatch.py
+!/tests/test_rebatch_h3.py

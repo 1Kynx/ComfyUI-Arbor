@@ -1,6 +1,6 @@
 r"""Exercise Arbor tiles and native H3 windows on CPU, without loading model weights.
 
-    python_embeded\python.exe tools\test_h3_windows.py <path-to-ComfyUI>
+    python_embeded\python.exe tests\test_h3_windows.py <path-to-ComfyUI>
 """
 import gc
 import logging

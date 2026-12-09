@@ -1,6 +1,6 @@
 r"""CPU-only round trips with ComfyUI's real NestedTensor and node schema.
 
-    python_embeded\python.exe tools\test_rebatch.py <path-to-ComfyUI>
+    python_embeded\python.exe tests\test_rebatch.py <path-to-ComfyUI>
 """
 
 import asyncio
