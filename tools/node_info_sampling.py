@@ -2,6 +2,53 @@
 
 from node_info import node
 
+node("Arbor_H3StreamDecode", en=dict(
+    desc="Decode a merged MiniMax H3 latent in short blocks and write the video as frames become available.",
+    inputs={"samples": ("Latent", "One H3 video or AV latent. Merge the sampler’s latent list before decoding."),
+            "vae": ("Video VAE", "The matching MiniMax H3 video VAE for the final resolution."),
+            "audio": ("Audio", "Optional full-length mono or stereo audio. For AV latents, supply the decoded audio separately."),
+            "decode_frames": ("Frames per decode", "Limit the latent input per block, measured in video frames. Default 39. Try 22 for lower memory use. Independent of the sampling context."),
+            "fps": ("Frame rate", "Playback frames per second. Keep 24 for the original H3 timing. Changing this changes the duration without interpolating frames or stretching audio."),
+            "bit_depth": ("Bit depth", "Auto selects 8-bit for sRGB or 10-bit for HDR. The encoder may fall back to a supported depth."),
+            "color_space": ("Color space", "Choose the color space of the decoded frames. Leave sRGB for standard H3 output. HDR and HDR PQ require corresponding HDR input."),
+            "chroma_subsampling": ("Chroma subsampling", "444 keeps full color detail, 422 halves horizontal color resolution and 420 halves both axes. Both auto and none use the codec default."),
+            "codec": ("Codec", "Auto writes H.264 MP4. AV1 also uses MP4. For ProRes, select MOV and ProRes in Save Video."),
+            "crf": ("CRF", "Lower values retain more detail and usually produce larger files. Default 18. H.264 accepts 0–51 and AV1 accepts 0–63. ProRes ignores CRF.")},
+    outputs=[("Video", "Temporary video file. Connect directly to Save Video and save before clearing temporary files.")],
+    doc="""## Long clips
+1. Connect the second sampler’s latent list to **Split and Merge for MiniMax H3**. Match the length and overlap used for splitting.
+2. Connect its merged latent and the video VAE here. A single unsplit H3 latent can also go straight in.
+3. Connect **Video** to **Save Video**. Set both format and codec to auto for H.264 and AV1. For ProRes, select MOV and ProRes. These settings let the saver reuse the encoded stream.
+
+## Timing and quality
+Keep **24 fps** for H3 audio sync. Higher frame rates play the same frames faster. Under **Advanced**, the default output is H.264 MP4 at CRF 18 with 8-bit sRGB and 4:2:0 chroma. ProRes and 4:4:4 or 4:2:2 chroma require ComfyUI 0.44 or later.
+
+The native H3 MT decoder blends five overlapping frames with the original VAE weights before clipping pixel values. Sol and other decoders may show motion changes at block boundaries. Converting the output back to a full image batch can exhaust memory again.
+"""), zh=dict(
+    name="MiniMax H3 流式解码",
+    desc="将合并后的 H3 潜空间分小段解码，边解码边写入视频，避免同时保留整条高清图像序列。",
+    inputs={"samples": ("潜空间", "接入单条 H3 视频或 AV 潜空间。采样器输出的分段列表需要先合并。"),
+            "vae": ("视频 VAE", "接入与最终画面匹配的 MiniMax H3 视频 VAE。"),
+            "audio": ("音频", "可选的整段单声道或立体声音频。AV 潜空间里的音频需单独解码后接入。"),
+            "decode_frames": ("每次解码帧数", "按视频帧数限制每次送入的潜空间长度，默认 39。内存紧张时可试 22。此设置与采样时的上下文长度相互独立。"),
+            "fps": ("帧率", "默认 24 帧/秒，保持 H3 的原始播放速度。修改帧率会改变时长，不会插帧或同步调整音频速度。"),
+            "bit_depth": ("位深", "auto 在 sRGB 下选 8 位，在 HDR 下选 10 位。实际位深取决于编码器支持。"),
+            "color_space": ("色彩空间", "按解码画面的实际色彩空间选择。普通 H3 输出保持 sRGB。仅在输入符合相应 HDR 标准时选择 HDR 或 HDR PQ。"),
+            "chroma_subsampling": ("色度子采样", "444 保留完整色彩分辨率，422 将色彩的水平分辨率减半，420 将横纵分辨率都减半。auto 和 none 均使用编码器默认值。"),
+            "codec": ("编码器", "auto 输出 H.264 MP4。AV1 也使用 MP4。选择 ProRes 时，请在「保存视频」中选择 MOV 和 ProRes。"),
+            "crf": ("CRF", "默认 18。数值越低，保留的细节越多，文件通常越大。H.264 支持 0–51，AV1 支持 0–63。ProRes 忽略此项。")},
+    outputs=[("视频", "输出临时视频文件。直接连接「保存视频」，清理临时文件前请先保存成片。")],
+    doc="""## 长视频二采
+1. 将二采输出的潜空间列表接到「MiniMax H3 分段与合并」，上下文长度和重叠与拆分端一致。
+2. 将合并后的潜空间与视频 VAE 接入本节点。单条未分段的 H3 潜空间也可以直接接入。
+3. 将「视频」直接接到「保存视频」。H.264 和 AV1 的格式与编码器均选 auto。使用 ProRes 时，格式选 MOV，编码器选 ProRes。这样保存节点就可以复用已编码的视频流。
+
+## 帧率与画质
+搭配 H3 原音频时建议保持 **24 帧/秒**。提高帧率会加快播放速度。「高级」设置默认输出 H.264 MP4，采用 CRF 18、8 位 sRGB 和 4:2:0 色度子采样。ProRes、4:4:4 和 4:2:2 需要 ComfyUI 0.44 或更高版本。
+
+原生 H3 MT 解码时，先按原生 VAE 的权重融合 5 帧重叠画面，再将像素值限制到输出范围。使用 Sol 或其他解码器时，接缝附近的运动可能变化。下游如果再次提取整段图像，仍有可能耗尽内存。
+"""))
+
 node("Arbor_H3TiledRefine", en=dict(
     desc="Reduce memory use by sampling MiniMax H3 in overlapping spatial tiles and blending them at each step. Each tile covers the current time window. Guides, denoise masks and matching reference videos are cropped to the tile.",
     inputs={"model": "A MiniMax H3 model, after its LoRAs and attention patches (Chunk FeedForward, Block Sparse Attention).",

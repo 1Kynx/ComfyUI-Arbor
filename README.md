@@ -58,12 +58,17 @@ Branches can hold branches — `{scene;shot}`, `{character;outfit}` — and the 
 | **Arbor/Data** | Panel · Number Slider · Number Sequence · Split Text · Prompt Template · Expression · Random · Collect · Index Switch |
 | **Arbor/Tree** | XY Lists · Tree to Data · Construct Tree · Reshape Tree · Tree Branch · Merge · Tree Statistics |
 | **Arbor/List** | List Item · Dispatch · Partition · Repeat · Sort List · Cross Reference |
-| **Arbor/Sampling** | Tiled Refine for MiniMax H3 · Add Guide Frames for MiniMax H3 · [Split and Merge for MiniMax H3](web/docs/Arbor_Rebatch.md) · Region Redraw for MiniMax H3 |
+| **Arbor/Sampling** | Tiled Refine for MiniMax H3 · Add Guide Frames for MiniMax H3 · [Split and Merge for MiniMax H3](web/docs/Arbor_Rebatch.md) · [Streaming Decode for MiniMax H3](web/docs/Arbor_H3StreamDecode.md) · Region Redraw for MiniMax H3 |
 
 *Media*: viewing, gridding, loading, saving and resizing pictures, videos and audio. *Data*: where values come from (typed,
 slid, generated, computed) and which one goes on. *Tree*: building, reshaping and flattening trees. *List*: the same operation on every branch.
 *Sampling*: re-sampling an existing MiniMax H3 video close to the original — overlapping spatial tiles that keep the whole
 timeline (2K refine on 16 GB, faster and closer to the original than one canvas) and single-frame guides from the original.
+
+For long H3 clips, merge the sampled **LATENT** windows with **Split and Merge for MiniMax H3**,
+then connect **Streaming Decode for MiniMax H3** directly to **Save Video**. The decoder writes
+frames to a temporary video as it goes. Keep 24 fps for H3 timing and leave the saver on auto
+for the default H.264 output. See the [streaming guide](web/docs/Arbor_H3StreamDecode.md) for other codecs.
 
 ## Languages and help
 
@@ -72,7 +77,7 @@ language setting (*Settings → Comfy → Locale*) — English and Simplified Ch
 languages fall back to English. Every node has a help page (inputs, outputs, how to use, examples)
 in the **Info** tab of ComfyUI's right-side panel.
 
-All of it is generated from `tools/node_info.py` + `tools/node_info_tree.py`:
+The help generator reads `tools/node_info.py`, `tools/node_info_tree.py` and `tools/node_info_sampling.py`.
 
 ```
 python_embeded\python.exe tools\build_locales.py <path-to-ComfyUI>

@@ -204,7 +204,7 @@ node("Arbor_Rebatch", en=dict(
 2. If you only use conditioning from **MiniMax H3 Reference to Video**, set `length` to the context length. If you also use its empty latent, connect the batch count from `GetImageSize` to `length` so the final window gets its actual length.
 3. Merge the second sampler’s **LATENT** output before VAE Decode to avoid keeping all decoded windows alongside the final image batch. Match length and overlap on both nodes and keep the windows in order. With 362 frames, **124 / 5** gives three equal windows.
 
-If the windows are already decoded, you can merge images directly. A large CPU merge may use temporary disk space when RAM is low. The console reports merge time separately from sampling.
+For long high-resolution clips, connect the merged latent to **Streaming Decode for MiniMax H3**, then **Save Video**. Regular VAE Decode can still allocate a full video worth of pixels. Already decoded images can be merged directly if they fit in memory.
 
 ## Window placement
 Length and overlap round down to the nearest 17n + 5. Each window advances by length minus overlap. The last window keeps only the remaining frames. For 243 frames, **124 / 5** gives two windows of 124 and **124 / 39** gives 124, 124 and 73. For 1,450 frames, **260 / 22** gives six windows of 260.
@@ -223,7 +223,7 @@ Image batches keep their exact length without padding. H3 Reference to Video can
 2. 只用参考转视频的条件时，`length` 可填上下文长度。若还要用它的空潜空间，把解码图像接到 `GetImageSize`，再将「批次数」接到 `length`，让尾段匹配实际帧数。
 3. 将二采输出的 **潜空间** 先合并，再做 VAE 解码。这样不用同时保存全部高清片段和合并后的图像。两个节点的长度和重叠须相同，保持片段顺序及帧数。362 帧设为 **124 / 5**，正好分成三段。
 
-已经解码的图像也能直接合并。内存紧张时，大批量图像合并可能占用临时磁盘空间。控制台会单独记录合并耗时。
+高清长片请将合并后的潜空间接到「MiniMax H3 流式解码」，再接「保存视频」。普通 VAE 解码仍可能为整片分配像素内存。内存充足时，也可以直接合并已经解码的图像。
 
 ## 窗口位置
 长度和重叠均向下对齐到 17n + 5。每次前进「长度减重叠」帧，尾段只保留实际剩余帧。243 帧设为 **124 / 5** 得到两段 124 帧，设为 **124 / 39** 得到 124、124、73 帧。1450 帧设为 **260 / 22** 得到六段 260 帧。

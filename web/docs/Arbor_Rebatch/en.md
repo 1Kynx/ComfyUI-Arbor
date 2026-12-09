@@ -23,7 +23,7 @@ Split one clip into MiniMax H3 windows or merge a list of processed windows usin
 2. If you only use conditioning from **MiniMax H3 Reference to Video**, set `length` to the context length. If you also use its empty latent, connect the batch count from `GetImageSize` to `length` so the final window gets its actual length.
 3. Merge the second sampler’s **LATENT** output before VAE Decode to avoid keeping all decoded windows alongside the final image batch. Match length and overlap on both nodes and keep the windows in order. With 362 frames, **124 / 5** gives three equal windows.
 
-If the windows are already decoded, you can merge images directly. A large CPU merge may use temporary disk space when RAM is low. The console reports merge time separately from sampling.
+For long high-resolution clips, connect the merged latent to **Streaming Decode for MiniMax H3**, then **Save Video**. Regular VAE Decode can still allocate a full video worth of pixels. Already decoded images can be merged directly if they fit in memory.
 
 ## Window placement
 Length and overlap round down to the nearest 17n + 5. Each window advances by length minus overlap. The last window keeps only the remaining frames. For 243 frames, **124 / 5** gives two windows of 124 and **124 / 39** gives 124, 124 and 73. For 1,450 frames, **260 / 22** gives six windows of 260.

@@ -1521,6 +1521,58 @@
       }
     }
   },
+  "Arbor_H3StreamDecode": {
+    "display_name": "MiniMax H3 流式解码",
+    "description": "将合并后的 H3 潜空间分小段解码，边解码边写入视频，避免同时保留整条高清图像序列。",
+    "inputs": {
+      "samples": {
+        "name": "潜空间",
+        "tooltip": "接入单条 H3 视频或 AV 潜空间。采样器输出的分段列表需要先合并。"
+      },
+      "vae": {
+        "name": "视频 VAE",
+        "tooltip": "接入与最终画面匹配的 MiniMax H3 视频 VAE。"
+      },
+      "audio": {
+        "name": "音频",
+        "tooltip": "可选的整段单声道或立体声音频。AV 潜空间里的音频需单独解码后接入。"
+      },
+      "decode_frames": {
+        "name": "每次解码帧数",
+        "tooltip": "按视频帧数限制每次送入的潜空间长度，默认 39。内存紧张时可试 22。此设置与采样时的上下文长度相互独立。"
+      },
+      "fps": {
+        "name": "帧率",
+        "tooltip": "默认 24 帧/秒，保持 H3 的原始播放速度。修改帧率会改变时长，不会插帧或同步调整音频速度。"
+      },
+      "bit_depth": {
+        "name": "位深",
+        "tooltip": "auto 在 sRGB 下选 8 位，在 HDR 下选 10 位。实际位深取决于编码器支持。"
+      },
+      "color_space": {
+        "name": "色彩空间",
+        "tooltip": "按解码画面的实际色彩空间选择。普通 H3 输出保持 sRGB。仅在输入符合相应 HDR 标准时选择 HDR 或 HDR PQ。"
+      },
+      "chroma_subsampling": {
+        "name": "色度子采样",
+        "tooltip": "444 保留完整色彩分辨率，422 将色彩的水平分辨率减半，420 将横纵分辨率都减半。auto 和 none 均使用编码器默认值。"
+      },
+      "codec": {
+        "name": "编码器",
+        "tooltip": "auto 输出 H.264 MP4。AV1 也使用 MP4。选择 ProRes 时，请在「保存视频」中选择 MOV 和 ProRes。"
+      },
+      "crf": {
+        "name": "CRF",
+        "tooltip": "默认 18。数值越低，保留的细节越多，文件通常越大。H.264 支持 0–51，AV1 支持 0–63。ProRes 忽略此项。"
+      }
+    },
+    "outputs": {
+      "0": {
+        "name": "视频",
+        "tooltip": "输出临时视频文件。直接连接「保存视频」，清理临时文件前请先保存成片。"
+      }
+    }
+  },
   "Arbor_H3RegionRedraw": {
     "display_name": "MiniMax H3 局部重绘",
     "description": "修复成片中蒙版覆盖的细节，包括人脸、手部和物体。也可用参考图替换蒙版里的主体。",

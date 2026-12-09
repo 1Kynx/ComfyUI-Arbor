@@ -4,3 +4,4 @@ __pycache__/
 !/tests/test_h3_windows.py
 !/tests/test_rebatch.py
 !/tests/test_rebatch_h3.py
+!/tests/test_h3_stream_decode.py

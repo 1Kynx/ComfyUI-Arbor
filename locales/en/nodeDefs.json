@@ -1521,6 +1521,58 @@
       }
     }
   },
+  "Arbor_H3StreamDecode": {
+    "display_name": "Streaming Decode for MiniMax H3",
+    "description": "Decode a merged MiniMax H3 latent in short blocks and write the video as frames become available.",
+    "inputs": {
+      "samples": {
+        "name": "Latent",
+        "tooltip": "One H3 video or AV latent. Merge the sampler’s latent list before decoding."
+      },
+      "vae": {
+        "name": "Video VAE",
+        "tooltip": "The matching MiniMax H3 video VAE for the final resolution."
+      },
+      "audio": {
+        "name": "Audio",
+        "tooltip": "Optional full-length mono or stereo audio. For AV latents, supply the decoded audio separately."
+      },
+      "decode_frames": {
+        "name": "Frames per decode",
+        "tooltip": "Limit the latent input per block, measured in video frames. Default 39. Try 22 for lower memory use. Independent of the sampling context."
+      },
+      "fps": {
+        "name": "Frame rate",
+        "tooltip": "Playback frames per second. Keep 24 for the original H3 timing. Changing this changes the duration without interpolating frames or stretching audio."
+      },
+      "bit_depth": {
+        "name": "Bit depth",
+        "tooltip": "Auto selects 8-bit for sRGB or 10-bit for HDR. The encoder may fall back to a supported depth."
+      },
+      "color_space": {
+        "name": "Color space",
+        "tooltip": "Choose the color space of the decoded frames. Leave sRGB for standard H3 output. HDR and HDR PQ require corresponding HDR input."
+      },
+      "chroma_subsampling": {
+        "name": "Chroma subsampling",
+        "tooltip": "444 keeps full color detail, 422 halves horizontal color resolution and 420 halves both axes. Both auto and none use the codec default."
+      },
+      "codec": {
+        "name": "Codec",
+        "tooltip": "Auto writes H.264 MP4. AV1 also uses MP4. For ProRes, select MOV and ProRes in Save Video."
+      },
+      "crf": {
+        "name": "CRF",
+        "tooltip": "Lower values retain more detail and usually produce larger files. Default 18. H.264 accepts 0–51 and AV1 accepts 0–63. ProRes ignores CRF."
+      }
+    },
+    "outputs": {
+      "0": {
+        "name": "Video",
+        "tooltip": "Temporary video file. Connect directly to Save Video and save before clearing temporary files."
+      }
+    }
+  },
   "Arbor_H3RegionRedraw": {
     "display_name": "Region Redraw for MiniMax H3",
     "description": "Repair masked details in a finished video, including faces, hands and objects. You can also replace a masked subject using a reference picture.",

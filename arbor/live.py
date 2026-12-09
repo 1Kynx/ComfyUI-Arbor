@@ -30,7 +30,7 @@ CORE_SAFE = {
 # file I/O, heavy image or model work, or lazy evaluation the in-place evaluator doesn't model
 ARBOR_UNSAFE = {"Arbor_ImageSlider", "Arbor_ImageGrid", "Arbor_VideoGrid", "Arbor_SmartResize", "Arbor_BatchPick",
                 "Arbor_SplitGrid", "Arbor_LoadFolder", "Arbor_LoadMedia", "Arbor_SaveByPath", "Arbor_IndexSwitch",
-                "Arbor_H3AddGuideFrames", "Arbor_H3TiledRefine", "Arbor_H3RegionRedraw",
+                "Arbor_H3AddGuideFrames", "Arbor_H3TiledRefine", "Arbor_H3StreamDecode", "Arbor_H3RegionRedraw",
                 "Arbor_H3RegionRun", "Arbor_H3RegionClips", "Arbor_H3RegionVideo"}
 MAX_NODES = 200
 
