@@ -278,9 +278,9 @@ class H3RebatchTests(unittest.TestCase):
     @torch.inference_mode()
     def test_merge_fresh_windows_without_split_metadata(self):
         source = images(240)
-        # Reconstruct a processed list from scratch with default 124 / 39.
+        # Reconstruct a processed list from a workflow saved with 124 / 39.
         processed = [source[:124] + 1, source[85:209] + 1, source[170:] + 1]
-        torch.testing.assert_close(join(processed), source + 1)
+        torch.testing.assert_close(join(processed, 124, 39), source + 1)
         for n in (1, 5, 19, 122, 124):
             short, = split(source[:n])
             self.assertTrue(torch.equal(short, source[:n]))

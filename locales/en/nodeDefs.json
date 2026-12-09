@@ -1507,7 +1507,7 @@
       },
       "context_overlap": {
         "name": "Context overlap",
-        "tooltip": "Shared video frames between adjacent windows. Default 39, minimum 5, step 17. Limited to context length minus 17."
+        "tooltip": "Shared video frames between adjacent windows. Default and minimum 5, step 17. Limited to context length minus 17."
       },
       "blend": {
         "name": "Blend overlaps",

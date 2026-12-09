@@ -9,7 +9,7 @@ Split one clip into MiniMax H3 windows or merge a list of processed windows usin
 - **Context length** `context_length` · *INT*  
   Window length in video frames. Default 124, minimum 22, step 17.
 - **Context overlap** `context_overlap` · *INT*  
-  Shared video frames between adjacent windows. Default 39, minimum 5, step 17. Limited to context length minus 17.
+  Shared video frames between adjacent windows. Default and minimum 5, step 17. Limited to context length minus 17.
 - **Blend overlaps** `blend` · *BOOLEAN*  
   Merge only. Pyramid weights favor the center of each window. Turn off to cut at the middle of each overlap if motion causes ghosting.
 

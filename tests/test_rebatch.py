@@ -54,9 +54,19 @@ class RebatchTests(unittest.TestCase):
                          ["media", "context_length", "context_overlap", "blend"])
         self.assertTrue(schema.inputs[-1].advanced)
         native = MiniMaxH3ContextWindowsNode.define_schema()
+        self.assertEqual(schema.inputs[1].default, native.inputs[1].default)
+        self.assertEqual(schema.inputs[2].default, 5)
         for ours, original in zip(schema.inputs[1:3], native.inputs[1:3]):
-            for key in ("default", "min", "max", "step"):
+            for key in ("min", "max", "step"):
                 self.assertEqual(getattr(ours, key), getattr(original, key))
+
+    def test_default_overlap(self):
+        source = ramp(243, 1, 1, 3)
+        parts, = Rebatch.execute(media=[source]).result
+        self.assertEqual([len(x) for x in parts], [124, 124])
+        self.assertTrue(torch.equal(parts[0][-5:], parts[1][:5]))
+        merged, = Rebatch.execute(media=[part.clone() for part in parts]).result
+        self.assertTrue(torch.equal(merged[0], source))
 
     def test_images(self):
         images = ramp(1440, 3, 4, 3)

@@ -196,7 +196,7 @@ node("Arbor_Rebatch", en=dict(
     desc="Split one clip into MiniMax H3 windows or merge a list of processed windows using the same length and overlap.",
     inputs={"media": ("Input", "Connect an image batch, an H3 video latent or an H3 AV latent. One clip is split or passed through if it fits. A list of two or more windows is merged in order."),
             "context_length": ("Context length", "Window length in video frames. Default 124, minimum 22, step 17."),
-            "context_overlap": ("Context overlap", "Shared video frames between adjacent windows. Default 39, minimum 5, step 17. Limited to context length minus 17."),
+            "context_overlap": ("Context overlap", "Shared video frames between adjacent windows. Default and minimum 5, step 17. Limited to context length minus 17."),
             "blend": ("Blend overlaps", "Merge only. Pyramid weights favor the center of each window. Turn off to cut at the middle of each overlap if motion causes ghosting.")},
     outputs=[("Batches", "A native list of the input type. One batch per window when splitting, one complete batch after merging.")],
     doc="""## Two-pass sampling
@@ -215,7 +215,7 @@ Image batches keep their exact length without padding. H3 Reference to Video can
     desc="单条视频按 MiniMax H3 上下文窗口分段，多段列表按相同的长度和重叠自动合并。",
     inputs={"media": ("输入", "接入一批图像、H3 视频潜空间或 H3 音视频联合潜空间。单条输入自动分段，未超过上下文长度时原样输出。含两段及以上的列表按顺序合并。"),
             "context_length": ("上下文长度", "每个窗口的原视频帧数。默认 124，最小 22，步长 17。"),
-            "context_overlap": ("上下文重叠", "相邻窗口共享的原视频帧数。默认 39，最小 5，步长 17，最大为上下文长度减 17。"),
+            "context_overlap": ("上下文重叠", "相邻窗口共享的原视频帧数。默认值和最小值均为 5，步长 17，最大为上下文长度减 17。"),
             "blend": ("融合重叠区域", "仅合并时生效。默认开启，按金字塔权重融合，越靠近窗口中心权重越高。运动区域出现重影时可关闭，在重叠区中点直接切换。")},
     outputs=[("批次", "与输入类型相同的 ComfyUI 原生列表。分段时每个窗口一批，合并后为一个完整批次。")],
     doc="""## 分段二采

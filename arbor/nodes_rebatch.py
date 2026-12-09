@@ -326,7 +326,7 @@ class Rebatch(IO.ComfyNode):
             [IO.MatchType.Input("media", template=kind, display_name="input"),
              IO.Int.Input("context_length", default=124, min=22, max=nodes.MAX_RESOLUTION, step=17,
                           tooltip="Window length in frames, on the H3 grid (17n + 5)."),
-             IO.Int.Input("context_overlap", default=39, min=5, step=17,
+             IO.Int.Input("context_overlap", default=5, min=5, step=17,
                           tooltip="Shared frames between windows. Use the same value to split and merge."),
              IO.Boolean.Input("blend", default=True, advanced=True,
                               tooltip="Merge with pyramid weights. Turn off to cut between windows without ghosting.")],
@@ -334,7 +334,7 @@ class Rebatch(IO.ComfyNode):
             ["H3", "rebatch", "context windows", "split video", "join latents", "AV", "重设批次", "分段合并"])
 
     @classmethod
-    def execute(cls, media, context_length=124, context_overlap=39, blend=True) -> IO.NodeOutput:
+    def execute(cls, media, context_length=124, context_overlap=5, blend=True) -> IO.NodeOutput:
         if not media:
             raise ValueError("H3: connect an image batch or a latent.")
         dims = _layout(media[0])
