@@ -7,15 +7,17 @@
   at every step, so a step only holds one tile's tokens.
 """
 
+import copy
 import logging
 import math
+from time import perf_counter
 
 import torch
 import torch.nn.functional as F
 
 from . import tree as T
 from .common import IO, schema
-from .media import is_video
+from .media import h3_frame_start, is_video
 
 CAT_SAMPLING = "Arbor/Sampling"
 log = logging.getLogger("Arbor")
@@ -409,6 +411,65 @@ def packed(payload: dict, text_len: int, size, audio_t: int, keeps: list, places
     return out
 
 
+def _window_origin(window) -> int:
+    """Undo MiniMaxH3._window_payload's shift only for looking up the full-length guide mask."""
+    if window is None:
+        return 0
+    return h3_frame_start(window.index_list[0]) - int(getattr(window, "causal_anchor_index", None) is not None)
+
+
+def _sample_stats(executor, *args, **kwargs):
+    """Report each sampler invocation, including model staging, without retaining its tensors."""
+    if not log.isEnabledFor(logging.INFO):
+        return executor(*args, **kwargs)
+    from comfy import model_management as mm
+
+    device = executor.class_obj.model_patcher.load_device
+
+    def available():
+        try:
+            ram = mm.get_free_memory(torch.device("cpu")) / 2**30
+            if device.type == "cuda":
+                return f"RAM {ram:.2f} GiB, VRAM {torch.cuda.mem_get_info(device)[0] / 2**30:.2f} GiB"
+            return f"RAM {ram:.2f} GiB"
+        except (RuntimeError, OSError):
+            return "memory statistics unavailable"
+
+    before = available()
+    start = perf_counter()
+    result = executor(*args, **kwargs)
+    elapsed = perf_counter() - start
+    log.info("H3 Tiled Refine: sample %s in %.2fs, free before [%s], after [%s]",
+             kwargs.get("latent_shapes"), elapsed, before, available())
+    return result
+
+
+def _prepare_guide_windows(executor, model, *args, **kwargs):
+    """Sequential warmup runs without transformer_options.context_window. Carry its origin
+    alongside the native windowed payload. Install on this run's handler only, in either node order."""
+    options = kwargs.get("model_options") or {}
+    handler = options.get("context_handler")
+    if getattr(handler, "sequential_steps", 0) > 0:
+        from comfy import patcher_extension
+        from comfy.context_windows import IndexListCallbacks
+
+        retain = handler.cond_retain_index_list
+
+        def resize(key, value, window, x, device, _conds):
+            if key != "minimax_payload" or not value.cond.get("keyframes"):
+                return None
+            resized = model.model.resize_cond_for_context_window(
+                key, value, window, x, device, retain_index_list=retain)
+            if resized is not None:
+                return resized._copy_with({**resized.cond, "arbor_guide_frame_offset": _window_origin(window)})
+
+        handler = options["context_handler"] = copy.copy(handler)
+        handler.callbacks = patcher_extension.copy_nested_dicts(handler.callbacks)
+        patcher_extension.add_callback_with_key(IndexListCallbacks.RESIZE_COND_ITEM, "arbor_guide_mask",
+                                                resize, handler.callbacks)
+    return executor(model, *args, **kwargs)
+
+
 def make_wrapper(tiles_y: int, tiles_x: int, overlap: int, feather: int, previous=None, guide_mask=None,
                  margin: int = 1):
     """model_function_wrapper: run each model call tile by tile and blend the denoised predictions. With a guide mask,
@@ -469,8 +530,12 @@ def make_wrapper(tiles_y: int, tiles_x: int, overlap: int, feather: int, previou
             if guide_mask is not None and keyframes:
                 if (h, w) not in grids:
                     grids[(h, w)] = mask_grid(guide_mask, h, w)
+                origin = payload.get("arbor_guide_frame_offset")
+                if origin is None:
+                    origin = _window_origin(c.get("transformer_options", {}).get("context_window"))
                 for j, kf in enumerate(keyframes):
-                    k = guide_keep(grids[(h, w)], kf["latent"], kf.get("resolved_frame_index", 0), box, margin)
+                    frame = origin + kf.get("resolved_frame_index", 0)
+                    k = guide_keep(grids[(h, w)], kf["latent"], frame, box, margin)
                     counts[0] += int(k.sum())
                     counts[1] += k.numel()
                     keeps[j] = None if bool(k.all()) else k
@@ -540,7 +605,7 @@ class H3TiledRefine(IO.ComfyNode):
         return schema(
             "Arbor_H3TiledRefine", "Tiled Refine for MiniMax H3", CAT_SAMPLING,
             "Lower an H3 step's memory by sampling the video in overlapping spatial tiles, blended at every "
-            "step. Each tile keeps all frames (the video is never split in time); guide frames, denoise masks and "
+            "step. Each tile keeps all frames in the current window. Guide frames, denoise masks and "
             "a reference video of the same frame are cropped to each tile. For low-denoise refinement of an "
             "existing video; 1x1 = off.",
             [IO.Model.Input("model", tooltip="A MiniMax H3 model (after LoRAs and attention patches)"),
@@ -568,11 +633,16 @@ class H3TiledRefine(IO.ComfyNode):
             log.warning("H3 Tiled Refine: dynamic VRAM is off, so every tile streams the weights again — "
                         "tiling saves memory but runs slower in this mode")
         m = model.clone()
+        from comfy.patcher_extension import WrappersMP
+        if not m.get_wrappers(WrappersMP.OUTER_SAMPLE, "arbor_h3_stats"):
+            m.add_wrapper_with_key(WrappersMP.OUTER_SAMPLE, "arbor_h3_stats", _sample_stats)
         previous = m.model_options.get("model_function_wrapper")
         mask = None if guide_mask is None else (guide_mask[None] if guide_mask.dim() == 2 else guide_mask).cpu()
         if mask is not None and not install_row_filter(m.model.diffusion_model):
             log.warning("H3 Tiled Refine: this H3 build can't take a guide mask; every tile keeps the whole guide")
             mask = None
+        if mask is not None and mask.shape[0] > 1:
+            m.add_wrapper_with_key(WrappersMP.PREPARE_SAMPLING, "arbor_guide_mask", _prepare_guide_windows)
         m.set_model_unet_function_wrapper(make_wrapper(int(tiles_y), int(tiles_x), ov, ov, previous, mask))
         return IO.NodeOutput(m)
 

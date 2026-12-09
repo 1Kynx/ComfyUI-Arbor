@@ -1,6 +1,6 @@
 # Tiled Refine for MiniMax H3
 
-Lower the memory of a MiniMax H3 step by sampling the video in overlapping spatial tiles, blended at every step. Every tile keeps all frames, so the video is never split in time; guide frames, denoise masks and a reference video of the same frame are cropped to each tile.
+Reduce memory use by sampling MiniMax H3 in overlapping spatial tiles and blending them at each step. Each tile covers the current time window. Guides, denoise masks and matching reference videos are cropped to the tile.
 
 ## Inputs
 
@@ -24,7 +24,10 @@ Lower the memory of a MiniMax H3 step by sampling the video in overlapping spati
 Re-sampling an existing video at low denoise — detail repair, an upscale pass — so the result stays close to the original. The encoded original is the start latent, a few steps from sigma ≈ 0.5–0.7. That latent already fixes composition and motion, so every tile only has to add local detail.
 
 ## How it works
-At every model call the video latent is cut into overlapping tiles on H3's 2 × 2 patch grid. Each tile keeps the whole timeline and goes through the model on its own, with the guide frames and the denoise mask cropped to it; H3 rebuilds its token layout for the tile's size. The denoised predictions are blended back with feathered weights before the next step. Audio is shared by every tile; its predictions are averaged (lock it with a 0 noise mask to keep the original).
+At every model call the video latent is cut into overlapping tiles on H3's 2 × 2 patch grid. Each tile covers the current window, or the whole clip when context windows are off. Arbor crops the guide frames and denoise mask to each tile. H3 rebuilds the token layout for its size. The denoised predictions are blended back with feathered weights before the next step. Audio is shared by every tile and its predictions are averaged (lock it with a 0 noise mask to keep the original).
+
+## Using context windows
+Connect **MiniMax H3 Context Windows → Tiled Refine for MiniMax H3 → BasicGuider**. Either order of the two model patches works. ComfyUI first selects a time window, then Arbor tiles its frames. Supply the guide mask for the full clip, including when using sequential steps. Windows overlap in frames and tiles overlap in pixels. Each window runs once per tile at a joint sampling step.
 
 ## Measured (124 frames, 9 guide frames, two steps)
 | Size | Untiled | Tiled | PSNR vs original |

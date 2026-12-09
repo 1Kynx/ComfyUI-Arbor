@@ -60,13 +60,19 @@ def is_dynamic_combo(inp) -> bool:
     return isinstance(inp, IO.DynamicCombo.Input)
 
 
+def socket_type(socket):
+    if isinstance(socket, (IO.MatchType.Input, IO.MatchType.Output)):
+        return socket.template.as_dict()["allowed_types"]
+    return socket.get_io_type()
+
+
 def type_name(inp, lang) -> str:
     h = HEAD[lang]
     if is_autogrow(inp):
         return f"{type_name(inp.template.input, lang)} × N"
     if is_dynamic_combo(inp):
         return "COMBO"
-    t = inp.get_io_type()
+    t = socket_type(inp)
     parts = [h["any"] if p == "*" else h["tree"] if p == "ARBOR_TREE" else p for p in str(t).split(",")]
     out = " / ".join(parts)
     if out == "COMBO" and getattr(inp, "options", None):
@@ -75,7 +81,7 @@ def type_name(inp, lang) -> str:
 
 
 def out_type(o, lang) -> str:
-    t = o.get_io_type() if hasattr(o, "get_io_type") else getattr(o, "io_type", "")
+    t = socket_type(o)
     h = HEAD[lang]
     t = h["any"] if t == "*" else h["tree"] if t == "ARBOR_TREE" else str(t).replace(",", " / ")
     return t + (" ×N" if getattr(o, "is_output_list", False) else "")

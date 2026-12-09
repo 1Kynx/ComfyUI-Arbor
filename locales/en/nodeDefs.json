@@ -1427,7 +1427,7 @@
   },
   "Arbor_H3TiledRefine": {
     "display_name": "Tiled Refine for MiniMax H3",
-    "description": "Lower the memory of a MiniMax H3 step by sampling the video in overlapping spatial tiles, blended at every step. Every tile keeps all frames, so the video is never split in time; guide frames, denoise masks and a reference video of the same frame are cropped to each tile.",
+    "description": "Reduce memory use by sampling MiniMax H3 in overlapping spatial tiles and blending them at each step. Each tile covers the current time window. Guides, denoise masks and matching reference videos are cropped to the tile.",
     "inputs": {
       "model": {
         "name": "model",
@@ -1490,6 +1490,34 @@
       "1": {
         "name": "count",
         "tooltip": "How many frames were anchored."
+      }
+    }
+  },
+  "Arbor_Rebatch": {
+    "display_name": "Split and Merge for MiniMax H3",
+    "description": "Split one clip into MiniMax H3 windows or merge a list of processed windows using the same length and overlap.",
+    "inputs": {
+      "media": {
+        "name": "Input",
+        "tooltip": "Connect an image batch, an H3 video latent or an H3 AV latent. One clip is split or passed through if it fits. A list of two or more windows is merged in order."
+      },
+      "context_length": {
+        "name": "Context length",
+        "tooltip": "Window length in video frames. Default 124, minimum 22, step 17."
+      },
+      "context_overlap": {
+        "name": "Context overlap",
+        "tooltip": "Shared video frames between adjacent windows. Default 39, minimum 5, step 17. Limited to context length minus 17."
+      },
+      "blend": {
+        "name": "Blend overlaps",
+        "tooltip": "Merge only. Pyramid weights favor the center of each window. Turn off to cut at the middle of each overlap if motion causes ghosting."
+      }
+    },
+    "outputs": {
+      "0": {
+        "name": "Batches",
+        "tooltip": "A native list of the input type. One batch per window when splitting, one complete batch after merging."
       }
     }
   },

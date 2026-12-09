@@ -24,6 +24,12 @@ VIEW_CRF = 8  # H.264 quality for videos re-encoded only to be shown (lower = cl
 VIEW_GOP = 12  # a keyframe every 12 frames in those videos (half a second at 24 fps)
 
 
+def h3_frame_start(t: int) -> int:
+    """Pixel-frame boundary of H3 latent t. Each group spans 1 + 4 + 4 + 4 + 4 frames."""
+    groups, remainder = divmod(t, 5)
+    return 17 * groups + (0, 1, 5, 9, 13)[remainder]
+
+
 def is_video(v) -> bool:
     return hasattr(v, "save_to") and hasattr(v, "get_dimensions")
 

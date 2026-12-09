@@ -191,6 +191,47 @@ Connect a video (Create Video, Load Video, a generated clip) and pick its frames
 - 序号超出批次范围会直接报错而不是跳过，避免输错了却没发现。
 """))
 
+node("Arbor_Rebatch", en=dict(
+    name="Split and Merge for MiniMax H3",
+    desc="Split one clip into MiniMax H3 windows or merge a list of processed windows using the same length and overlap.",
+    inputs={"media": ("Input", "Connect an image batch, an H3 video latent or an H3 AV latent. One clip is split or passed through if it fits. A list of two or more windows is merged in order."),
+            "context_length": ("Context length", "Window length in video frames. Default 124, minimum 22, step 17."),
+            "context_overlap": ("Context overlap", "Shared video frames between adjacent windows. Default 39, minimum 5, step 17. Limited to context length minus 17."),
+            "blend": ("Blend overlaps", "Merge only. Pyramid weights favor the center of each window. Turn off to cut at the middle of each overlap if motion causes ghosting.")},
+    outputs=[("Batches", "A native list of the input type. One batch per window when splitting, one complete batch after merging.")],
+    doc="""## Two-pass sampling
+1. Split the first pass’s AV latent once. Use the same output for both paths. VAE-decode the video for the reference node’s `ref_video` and upscale the latents for the second sampler.
+2. If you only use conditioning from **MiniMax H3 Reference to Video**, set `length` to the context length. If you also use its empty latent, connect the batch count from `GetImageSize` to `length` so the final window gets its actual length.
+3. Merge the second sampler’s **LATENT** output before VAE Decode to avoid keeping all decoded windows alongside the final image batch. Match length and overlap on both nodes and keep the windows in order. With 362 frames, **124 / 5** gives three equal windows.
+
+If the windows are already decoded, you can merge images directly. A large CPU merge may use temporary disk space when RAM is low. The console reports merge time separately from sampling.
+
+## Window placement
+Length and overlap round down to the nearest 17n + 5. Each window advances by length minus overlap. The last window keeps only the remaining frames. For 243 frames, **124 / 5** gives two windows of 124 and **124 / 39** gives 124, 124 and 73. For 1,450 frames, **260 / 22** gives six windows of 260.
+
+Image batches keep their exact length without padding. H3 Reference to Video can trim unaligned images at the end. Split the H3 latent before decoding to keep even the last window aligned.
+"""), zh=dict(
+    name="MiniMax H3 分段与合并",
+    desc="单条视频按 MiniMax H3 上下文窗口分段，多段列表按相同的长度和重叠自动合并。",
+    inputs={"media": ("输入", "接入一批图像、H3 视频潜空间或 H3 音视频联合潜空间。单条输入自动分段，未超过上下文长度时原样输出。含两段及以上的列表按顺序合并。"),
+            "context_length": ("上下文长度", "每个窗口的原视频帧数。默认 124，最小 22，步长 17。"),
+            "context_overlap": ("上下文重叠", "相邻窗口共享的原视频帧数。默认 39，最小 5，步长 17，最大为上下文长度减 17。"),
+            "blend": ("融合重叠区域", "仅合并时生效。默认开启，按金字塔权重融合，越靠近窗口中心权重越高。运动区域出现重影时可关闭，在重叠区中点直接切换。")},
+    outputs=[("批次", "与输入类型相同的 ComfyUI 原生列表。分段时每个窗口一批，合并后为一个完整批次。")],
+    doc="""## 分段二采
+1. 一采的 AV 潜空间只拆一次。从同一个输出分两路，一路经 VAE 解码接到「MiniMax H3 参考转视频」的 `ref_video`，另一路将潜空间升采样后送入二采。
+2. 只用参考转视频的条件时，`length` 可填上下文长度。若还要用它的空潜空间，把解码图像接到 `GetImageSize`，再将「批次数」接到 `length`，让尾段匹配实际帧数。
+3. 将二采输出的 **潜空间** 先合并，再做 VAE 解码。这样不用同时保存全部高清片段和合并后的图像。两个节点的长度和重叠须相同，保持片段顺序及帧数。362 帧设为 **124 / 5**，正好分成三段。
+
+已经解码的图像也能直接合并。内存紧张时，大批量图像合并可能占用临时磁盘空间。控制台会单独记录合并耗时。
+
+## 窗口位置
+长度和重叠均向下对齐到 17n + 5。每次前进「长度减重叠」帧，尾段只保留实际剩余帧。243 帧设为 **124 / 5** 得到两段 124 帧，设为 **124 / 39** 得到 124、124、73 帧。1450 帧设为 **260 / 22** 得到六段 260 帧。
+
+本节点对图像不补帧。「MiniMax H3 参考转视频」可能裁掉未对齐的末尾图像。建议先拆 H3 潜空间再解码，这样尾段也符合 H3 的帧数要求。
+"""))
+
+
 node("Arbor_SplitGrid", en=dict(
     desc="Cut a grid picture — a storyboard sheet, a contact sheet, a sprite sheet — into its panels, row by row. Gutters and margins are found and left out; without them the picture is cut evenly.",
     inputs={"image": "One sheet, or a batch / list of sheets — each sheet becomes one branch.",

@@ -3,7 +3,7 @@
 from node_info import node
 
 node("Arbor_H3TiledRefine", en=dict(
-    desc="Lower the memory of a MiniMax H3 step by sampling the video in overlapping spatial tiles, blended at every step. Every tile keeps all frames, so the video is never split in time; guide frames, denoise masks and a reference video of the same frame are cropped to each tile.",
+    desc="Reduce memory use by sampling MiniMax H3 in overlapping spatial tiles and blending them at each step. Each tile covers the current time window. Guides, denoise masks and matching reference videos are cropped to the tile.",
     inputs={"model": "A MiniMax H3 model, after its LoRAs and attention patches (Chunk FeedForward, Block Sparse Attention).",
             "tiles_x": "Tiles across. 0 = auto: the fewest tiles that keep each one about H3's native 768 × 1344 size. 1 with tiles_y 1 = off.",
             "tiles_y": "Tiles down. 0 = auto.",
@@ -14,7 +14,10 @@ node("Arbor_H3TiledRefine", en=dict(
 Re-sampling an existing video at low denoise — detail repair, an upscale pass — so the result stays close to the original. The encoded original is the start latent, a few steps from sigma ≈ 0.5–0.7. That latent already fixes composition and motion, so every tile only has to add local detail.
 
 ## How it works
-At every model call the video latent is cut into overlapping tiles on H3's 2 × 2 patch grid. Each tile keeps the whole timeline and goes through the model on its own, with the guide frames and the denoise mask cropped to it; H3 rebuilds its token layout for the tile's size. The denoised predictions are blended back with feathered weights before the next step. Audio is shared by every tile; its predictions are averaged (lock it with a 0 noise mask to keep the original).
+At every model call the video latent is cut into overlapping tiles on H3's 2 × 2 patch grid. Each tile covers the current window, or the whole clip when context windows are off. Arbor crops the guide frames and denoise mask to each tile. H3 rebuilds the token layout for its size. The denoised predictions are blended back with feathered weights before the next step. Audio is shared by every tile and its predictions are averaged (lock it with a 0 noise mask to keep the original).
+
+## Using context windows
+Connect **MiniMax H3 Context Windows → Tiled Refine for MiniMax H3 → BasicGuider**. Either order of the two model patches works. ComfyUI first selects a time window, then Arbor tiles its frames. Supply the guide mask for the full clip, including when using sequential steps. Windows overlap in frames and tiles overlap in pixels. Each window runs once per tile at a joint sampling step.
 
 ## Measured (124 frames, 9 guide frames, two steps)
 | Size | Untiled | Tiled | PSNR vs original |
@@ -51,7 +54,7 @@ The same 2K refine, three steps: sampling 355 s instead of 423 s, as sharp, as c
 With core **Model Sparse Attention**, leave `sink_conditioning` on. It keeps the text and the references exact for every token, and that is most of the attention's work in a refine. Letting the reference be attended sparsely like the video was a tenth quicker in the same test, and came out 1 dB further from the draft.
 """), zh=dict(
     name="MiniMax H3 分块精修",
-    desc="把 MiniMax H3 每一步的画面切成重叠的空间块分别采样、每步羽化融合，降低显存。每块保留全部帧（不切时间）；引导帧、去噪蒙版和同画面的参考视频按块同步裁剪。",
+    desc="把 MiniMax H3 每一步的画面切成重叠的空间块分别采样，每步羽化融合，降低显存。每块保留当前时间窗口内的全部帧，引导帧、去噪蒙版和同画面的参考视频按块同步裁剪。",
     inputs={"model": ("模型", "MiniMax H3 模型，接在 LoRA 和注意力补丁（Chunk FeedForward、Block Sparse Attention）之后。"),
             "tiles_x": ("横向块数", "横向分几块。0 = 自动：每块约为 H3 原生 768 × 1344 尺寸时块数最少。与纵向都为 1 = 关闭。"),
             "tiles_y": ("纵向块数", "纵向分几块。0 = 自动。"),
@@ -62,7 +65,10 @@ With core **Model Sparse Attention**, leave `sink_conditioning` on. It keeps the
 在原视频基础上低去噪二次采样——细节修复、放大精修——结果尽量贴近原片。原片编码成起始 latent，从 sigma ≈ 0.5–0.7 采几步。构图和动作已经由 latent 决定，每块只需补局部细节。
 
 ## 原理
-每次模型调用，把视频 latent 按 H3 的 2 × 2 补丁网格切成重叠的块。每块保留完整时间轴，单独送进模型，引导帧和去噪蒙版裁到同一块；H3 按块的尺寸重建 token 布局。去噪预测按羽化权重融合，再进入下一步。音频是所有块共享的，预测取平均（用 0 噪声蒙版锁定即可保留原音频）。
+每次模型调用，把视频 latent 按 H3 的 2 × 2 补丁网格切成重叠的块。每块包含当前窗口的全部帧，未开启上下文窗口时包含整段视频。Arbor 将引导帧和去噪蒙版裁到同一块，H3 按块的尺寸重建 token 布局。去噪预测按羽化权重融合，再进入下一步。音频是所有块共享的，预测取平均（用 0 噪声蒙版锁定即可保留原音频）。
+
+## 搭配上下文窗口
+推荐接法为 **MiniMax H3 上下文窗口 → MiniMax H3 分块精修 → BasicGuider**。前两个模型节点互换顺序也可以。ComfyUI 先选时间窗口，Arbor 再把窗口中的画面分块。「引导蒙版」接整段视频的蒙版即可，开启顺序步数时也一样。窗口重叠按帧计算，空间块重叠按像素计算。联合采样时，每个窗口的每个空间块都要单独计算一次。
 
 ## 实测（124 帧、9 个引导帧、两步）
 | 尺寸 | 不分块 | 分块 | 对原片 PSNR |
