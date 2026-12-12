@@ -96,9 +96,13 @@ def _saved_helpers(prompt):
                     clip_sources[node_id] = bundle[0]
         elif node.get("class_type") == REDRAW_VIDEO:
             images, ready = inputs.get("images"), inputs.get("ready")
-            if is_link(images) and images[1] == 0 and is_link(ready) and ready[1] == 0:
-                videos.append((images[0], node_id, ready[0]))
-    routes = {run: (video, clips) for run, video, clips in videos if clip_sources.get(clips) == run}
+            if is_link(images) and is_link(ready) and ready[1] == 0:
+                videos.append((images, node_id, ready[0]))
+    routes = {}
+    for images, video, clips in videos:
+        run = clip_sources.get(clips)
+        if run is not None and (images == [run, 0] or prompt[run]["inputs"].get("_defer_paste")):
+            routes[run] = (video, clips)
     return routes, clip_sources
 
 
@@ -220,10 +224,30 @@ def with_region_outputs(payload):
             if node_id in new:
                 updated[node_id]["class_type"] = REDRAW_RUN
 
-    for node_id, (video, clips) in new.items():
-        updated[clips] = {"class_type": REDRAW_CLIPS, "inputs": {"bundle": [node_id, 1]}}
-        # Saving just the whole video also publishes the clips from that exact run.
-        updated[video] = {"class_type": REDRAW_VIDEO, "inputs": {"images": [node_id, 0], "ready": [clips, 0]}}
+    for node_id, (video, clips) in routes.items():
+        graph = updated if updated is not None else prompt
+        source = graph[node_id]["inputs"]
+        if node_id in new:
+            updated[clips] = {"class_type": REDRAW_CLIPS, "inputs": {"bundle": [node_id, 1]}}
+            final = {"images": [node_id, 0], "ready": [clips, 0]}
+        else:
+            # A saved API prompt may rewire the public node ID after expansion.
+            # Always composite against the same source that supplied the crops.
+            final = graph[video]["inputs"]
+            if not source.get("_defer_paste") or (source.get("images") == final["images"] and "image_feather" not in source):
+                continue
+            if updated is None:
+                updated = prompt.copy()
+            source, final = source.copy(), final.copy()
+            updated[node_id] = {**graph[node_id], "inputs": source}
+        if source.get("compare") is None and is_link(source.get("images")):
+            # Only the compositor depends on RGB feather. Source links may
+            # already point to an earlier redraw's compositor in this graph.
+            final["images"] = source["images"]
+            if "image_feather" in source:
+                final["image_feather"] = source.pop("image_feather")
+            source["_defer_paste"] = True
+        updated[video] = {**graph.get(video, {}), "class_type": REDRAW_VIDEO, "inputs": final}
     return {**payload, "prompt": updated} if updated is not None else payload
 
 

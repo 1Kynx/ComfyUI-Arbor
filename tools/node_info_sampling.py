@@ -205,6 +205,8 @@ node("Arbor_H3RegionRedraw", en=dict(
             "vae": "The H3 video VAE.",
             "clip": "The H3 text encoder.",
             "images": "The finished video's frames.",
+            "audio": ("audio", "Optional soundtrack starting at frame 0, or a MiniMax H3 audio or AV latent. All regions use the same timeline at 24 fps. Leave disconnected for silent sampling."),
+            "audio_vae": ("audio VAE", "Connect the MiniMax H3 audio VAE for raw AUDIO. A pre-encoded H3 latent needs no audio VAE."),
             "masks": "One mask per frame. To repair several tracked objects separately, connect the native SAM3 Track to Mask output here, enter their IDs (e.g. `5,9`) in its `object_indices`, and set group size to 0. Subject masks take precedence where they overlap.",
             "subject_masks": "One mask per subject. Each is filtered by max_size and redrawn separately using the reference of the same number, or the prompt when no reference is connected. Subject masks take precedence over ordinary masks.",
             "subject_references": "H3 encodes each picture with its native `max` reference size for the matching subject. The node passes your prompt as written. Use `<Picture 1>` to describe how the subject should use that picture. Larger references can increase sampling time.",
@@ -221,7 +223,7 @@ node("Arbor_H3RegionRedraw", en=dict(
             "paste": "`mask` follows the selection on each source frame. With zero mask growth, feathering stays inside the selection and an empty frame gets no repair. `bbox` uses a steady rectangle around the region.",
             "grow": "Expands the outline used for sampling and pasting, even when both feather values are 0. Measured as a fraction of region size in source pixels. New nodes default to 0.15. In mask mode the outline grows by a uniform Euclidean distance.",
             "feather": ("sampling feather", "Width of the denoise transition around the sampling mask, as a fraction of region size. New nodes default to 0 for hard sampling. A higher value softens the transition in the decoded crop."),
-            "image_feather": ("paste feather", "Width of the blend back into the original pixels, measured inward from the grown outline as a fraction of region size. New nodes default to 0.05. Set 0 for a hard paste edge or -1 to follow sampling feather."),
+            "image_feather": ("paste feather", "Width of the blend back into the original pixels, measured inward from the grown outline as a fraction of region size. Range 0 to 0.5, default 0.05. Set 0 for a hard paste edge. With a fixed seed and cached crops, changing just this value skips sampling and VAE decoding."),
             "temporal_blend": "Maximum number of tracked frames above max_size to use for a transition at a size crossing. The default is 8. Set to 0 to stop the repair at the size limit. Applies to ordinary and subject masks."},
     outputs=["The video with the regions redrawn and pasted back at the source resolution.",
              "One source clip per crop at the sampling size, in report order. Cached in CPU memory on the first run.",
@@ -233,13 +235,18 @@ A face a few dozen pixels wide is more than the model can draw at 2K. More tiles
 ## Repairing faces
 It works on a 768p draft as well as on a 2K video. Connect SAM3 Track to Mask with `face:16` as the SAM3 prompt to `masks`. To run the two-step face example, set Manual Sigmas to `0.7, 0.494118, 0`, select the lcm sampler and set `denoise` to 1. If a face still looks unlike the original, lower `denoise` or use Manual Sigmas `0.5, 0.3, 0`. Use `object_indices` to select the faces to repair. The main character and other tracked faces use the same size filter.
 
+## Dialogue and multiple faces
+Use one Get Video Components node. Share its frames between tracking and redraw, and connect its soundtrack to `audio` with the H3 audio VAE on `audio VAE`. You can also connect an H3 audio or AV latent directly. Match the first audio sample to the first video frame. Use 24 fps. Longer tracks are trimmed and a short track leaves the remaining frames without audio guidance.
+
+Each crop uses the same soundtrack at its own source times, including borrowed context frames. H3 keeps the audio latent locked while redrawing the video. All visible faces can respond to the same words, including listeners. The node does not identify speakers or guarantee lip sync. To limit guidance to one person, select only that face for this pass. The output contains images only. Keep the original audio connected to Create Video.
+
 ## Size transitions in a continuous shot
 Suppose a face is small at the start of a shot and grows beyond `max_size` as the camera moves closer. On a qualifying track, H3 uses the selected denoise strength through the last frame at or below the size limit, then tapers the repair over up to `temporal_blend` consecutive detected frames above the limit. When the face becomes small again, the preceding oversized frames lead back into the repair. If the two ramps meet during a short oversized interval, the stronger repair applies on each frame. The default of 8 frames covers up to one third of a second at 24 fps. Set it to 0 for a hard size cutoff.
 
 These transitions use existing frames and preserve playback duration. A track appearing or disappearing, a shot cut, and the boundary between sampling windows do not trigger a size transition. For subjects, the same size transitions apply with or without a reference picture. Each subject keeps its own numbered reference.
 
 ## Writing the prompt
-The default describes the visible detail in the source shot. Surface patterns follow the material, facial features follow the original expression and hand shapes follow the gesture and points of contact. The prompt asks the detail to match the shot's lighting, focus and motion blur. Its three H3 fields are `integrated_multimodal_description`, `overall_soundscape` and `non_diegetic_music`. Both sound fields are `N/A` because the redraw uses silent audio.
+The default describes the visible detail in the source shot. Surface patterns follow the material, facial features follow the original expression and hand shapes follow the gesture and points of contact. The prompt asks the detail to match the shot's lighting, focus and motion blur. Its three H3 fields are `integrated_multimodal_description`, `overall_soundscape` and `non_diegetic_music`. The two sound fields default to `N/A`. The connected audio remains locked regardless of the prompt.
 
 To request a specific change, keep the three fields and describe the subject and action in the first field.
 
@@ -277,20 +284,22 @@ Write in English, as the guide does. Text that shows on screen goes in double qu
 ## How it works
 1. Every separate piece of a mask is a region. Each is followed from frame to frame by where it is and how large, within a shot, so something that is there for two seconds costs nothing afterwards. A region hidden for up to a second is picked up again.
 2. Each region gets a crop that holds still, and moves only when the region would near its edge: the model takes a moving crop for a moving camera, and shakes what surrounds the region. It grows with the region in a push-in. The crop is enlarged to `refine_size` and redrawn without a guide. Only the area around the mask is redrawn, as with Set Latent Noise Mask: the rest of the crop stays and gives the model something to match. At `group_size` 0, each crop window has its own H3 sampling pass. A positive value lets nearby regions visible at the same time share a crop when that saves work and preserves their context and enlargement. H3 can also place compatible crop windows end to end in one sampling pass. This saves calls, but one region's frames can influence another's redraw.
-3. Before pasting, the node compares source and generated detail at quarter resolution and compensates for smooth lighting and contrast changes. If the masked RMS difference stays within one 8-bit brightness level throughout the window, the redraw keeps its generated geometry. Each region in a shared crop is checked separately. A window with a structural change uses the usual per-frame translation and uniform-scale fit for each ordinary region. For a subject, an edge correction or adjacent change above 1.25% of the canvas short edge (6 pixels at 480), or a scale change above 5%, keeps the generated geometry throughout the window. Accepted subject corrections ease to zero at sampling-window boundaries.
+3. Before pasting, the node checks each region for structural changes at quarter resolution. If needed, it estimates translation and scale from local detail after removing smooth lighting variations. It gives less weight to local changes such as moving lips and blinking eyes when aligning the whole face. It skips areas with too little texture, corrections below 0.05 pixels and moves that fail to improve the match. Only the coordinates change. The original decoded colours are used for the warp. For a subject, an edge correction or adjacent change above 1.25% of the canvas short edge (6 pixels at 480), or a scale change above 5%, keeps the generated geometry throughout the window. Accepted subject corrections ease to zero at sampling-window boundaries.
 4. Growth sets the outline for sampling and the outer limit of the paste. With sampling feather enabled, each video latent cell uses the average edit strength of the pixels and frames it covers. Each sampling step can then retain some source detail near that edge. The decoded result is visible in `refined_clips`.
-5. After alignment, paste feather blends the decoded pixels with the source inside the grown outline. A width of 0 pastes to that outline with a hard edge. To see the effect of this control, inspect the full `images` output. Workflows saved with a single feather control use -1 for paste feather so the two widths stay linked.
+5. After alignment, paste feather blends the decoded pixels with the source inside the grown outline. A width of 0 pastes to that outline with a hard edge. Sampling feather and paste feather are independent. To match their widths, enter the same value for both. Check the full `images` output to see the paste edge.
 
 In `mask` mode, sampling feather extends inward when `grow` is 0 and its Gaussian transition can extend across the grown outline when `grow` is positive, while paste feather always extends inward. With both widths at 0, the hard sampling mask selects whole latent cells and resampling the paste mask at fractional source coordinates can still give edge pixels partial opacity.
 
 With adaptive context, a distant face can use the full requested surroundings. The node compares the largest requested crop height with the 10th percentile across the track. If the largest exceeds it by more than 35%, the crop changes size smoothly, including when a long close-up follows a wide view. When a single region needs less than 2× enlargement, a context value above 1.5 gradually tightens toward a closer view. The crop centre has room to stay still as the mask edge moves. If the region and its blend edge already exceed the canvas, the crop keeps their visible extent and scales it to fit. The maximum-size filter measures the long edge of each source mask.
 
-A continuous region within one shot stays in a single sampling window for up to 362 frames (about 15 seconds at 24 fps). A 294-frame track is sampled end to end. Longer tracks are split into windows. Longer windows require more memory during sampling.
+A continuous region within one shot stays in a single sampling window for up to 362 frames (about 15 seconds at 24 fps). For longer tracks, where H3's padding permits, adjoining windows share 2 or 4 real frames without adding sampling steps. Arbor aligns and blends the two predictions for each shared frame. The output duration stays the same.
 
 Connect KSamplerSelect and Manual Sigmas as you would on a custom sampler.
 
 ## How long it takes
-A 768p shot of 243 frames with 22 crops and two steps took 268 s at `refine_size` 448, including 116 s for the VAE and 107 s for sampling. The VAE uses 256 px tiles that overlap by at least 64 px. Two tiles across cover up to 448 px, three up to 640, and four up to 832. At 512 the same shot took 425 s with similar face quality. Connected regions are identified on the CPU. Cropping, feathering, alignment and blending use the GPU in batches and can fall back to the CPU.
+For the standard FP16 H3 video VAE on CUDA, Arbor uses 272 px tiles when they reduce the total tiled area by at least 20%. At 480 × 480 this reduces nine tiles to four, preserving the canvas size and at least 64 px of overlap. Each tile needs a little more VRAM. If it runs out, the node retries with the original 256 px grid. The tile layout can affect fine details even with the same seed. The shared VAE and reference encodes keep their own settings.
+
+The sampler still runs the requested steps independently for each isolated region. For faster previews, try 448 px and a context of 2.3. The smaller field of view can change the result.
 
 The main IMAGE output keeps the input dimensions and dtype. A float32 RGB frame takes 12 bytes per pixel. The node requests reusable memory from ComfyUI and copies the original frames in batches at the first paste. Both input and output need to fit.
 
@@ -298,7 +307,9 @@ To compare a repair, connect `original_clips` and `refined_clips` to separate pr
 
 To save a side-by-side comparison, connect both clips directly to Image Stitch, use zero spacing, then connect Create Video and Save Video. Each pair already has matching dimensions, so Arbor skips the redundant resize on this connection.
 
-The first run keeps the original and decoded crops together in CPU memory, even when only the finished video is connected. On ComfyUI versions with cache-provider support, the active Region Redraw node keeps its latest crop result independently of the finished video. Connect either crop output and queue again to read the same frames after ComfyUI has evicted the full redraw result. The crop cache holds references to the existing tensors. It makes no extra copy of the full video. Changing an input such as the seed requests a new generation. Restarting ComfyUI or clearing its memory releases the saved crops. Older ComfyUI versions rely on their native cache, and disabling caching disables reuse.
+Fix the seed, change only `image_feather`, then queue again to check the full `images` output. Arbor can realign and composite the cached crops without running H3 sampling or VAE decoding again. Changes to the sampling feather, masks, audio or seed require new samples.
+
+The first run keeps the original and decoded crops together in CPU memory, even when only the finished video is connected. On ComfyUI versions with cache-provider support, the active Region Redraw node keeps its latest crop result independently of the finished video. Connect either crop output and queue again to read the same frames after ComfyUI has evicted the full redraw result. The crop cache holds references to the existing tensors. It makes no extra copy of the full video. Restarting ComfyUI or clearing its memory releases the saved crops. Older ComfyUI versions rely on their native cache, and disabling caching disables reuse.
 
 Each output stores RGB pixels as float16. Together the two clips use `width × height × frames × 12` bytes per crop. For example, a pair of 24-frame crops at 768 × 768 occupies 162 MiB of RAM. Add the sizes of all crops for a multi-region repair.
 
@@ -344,6 +355,8 @@ What is redrawn is drawn anew, not recovered. It can change between seeds.
             "vae": ("VAE", "H3 视频 VAE。"),
             "clip": ("CLIP", "H3 文本编码器。"),
             "images": ("图像", "成片的帧。"),
+            "audio": ("音频", "可接从第 0 帧开始的原音轨，或 MiniMax H3 音频、音视频联合潜空间。所有区域按 24 帧/秒共用这条音轨。不接时使用静音。"),
+            "audio_vae": ("音频 VAE", "输入音频（AUDIO）时接 MiniMax H3 音频 VAE。已编码的 H3 潜空间无需再接。"),
             "masks": ("蒙版", "按提示词重画的部分，每帧一张蒙版。要分开修复多个跟踪对象，把原生 SAM3 Track to Mask 的输出直接接到这里，在它的 `object_indices` 填入编号（如 `5,9`），并将合并尺寸设为 0。与主体蒙版重叠的部分优先按主体处理。"),
             "subject_masks": ("主体蒙版", "每个主体一张蒙版，按最大尺寸筛选后单独重画。接参考图时按编号配对，未接时使用提示词。与普通蒙版相交时，主体蒙版优先。"),
             "subject_references": ("主体参考图", "H3 按原生 `max` 参考尺寸编码此图，用于编号相同的主体。节点原样传入你写的提示词，可以用 `<Picture 1>` 指定要参考的特征。大参考图可能增加采样耗时。"),
@@ -360,7 +373,7 @@ What is redrawn is drawn anew, not recovered. It can change between seeds.
             "paste": ("贴回方式", "`mask` 逐帧跟随选区。外扩为 0 时，羽化和回贴都限于当帧选区，空蒙版帧保留原画面。`bbox` 使用包住该区域的稳定矩形。"),
             "grow": ("外扩", "同时扩大采样和贴回使用的轮廓，两项羽化都为 0 时仍生效。按区域尺寸的比例换算为原片像素，新节点默认 0.15。mask 模式沿轮廓按欧氏距离向外扩张。"),
             "feather": ("采样羽化", "控制采样蒙版边缘的降噪过渡宽度，按区域尺寸的比例计算。新节点默认 0，使用硬边采样蒙版。调大后可在精修片段中看到更柔和的过渡。"),
-            "image_feather": ("贴回羽化", "从外扩后的轮廓向内混合精修画面和原片。宽度按区域尺寸的比例计算，新节点默认 0.05。设为 0 使用硬边贴回，设为 -1 跟随采样羽化。"),
+            "image_feather": ("贴回羽化", "从外扩后的轮廓向内混合精修画面和原片。宽度按区域尺寸的比例计算，范围 0～0.5，默认 0.05。设为 0 时使用硬边贴回。固定种子且裁片缓存可用时，只改这一项可跳过采样和 VAE 解码。"),
             "temporal_blend": ("时间过渡帧数", "普通蒙版或主体蒙版跨越最大尺寸时，最多借用多少个仍有检测的超限帧逐渐改变重绘强度。默认 8 帧，设为 0 时在尺寸界限处直接停止或恢复修复。")},
     outputs=[("图像", "原分辨率的完整视频，已贴回修复区域。"),
              ("原片段", "从原视频裁出并放大到采样尺寸的画面。每个裁切框一段，顺序与报告一致，首次运行即缓存在 CPU 内存中。"),
@@ -372,13 +385,18 @@ What is redrawn is drawn anew, not recovered. It can change between seeds.
 ## 修复人脸
 768p 草稿和 2K 成片都能用。把 SAM3 提示词写成 `face:16`，SAM3 Track to Mask 接到 `蒙版`。要运行两步人脸修复示例，Manual Sigmas 填 `0.7, 0.494118, 0`，采样器选 lcm，`降噪` 设为 1。如果脸和原片还是差得多，可以调小 `降噪`，或者把 Manual Sigmas 改成 `0.5, 0.3, 0`。在 `object_indices` 选中要修复的人脸。主角和其他被跟踪的人脸采用相同的尺寸筛选规则。
 
+## 对白与多人修脸
+使用同一个「获取视频组件」节点，将图像同时接给跟踪和局部重绘，将音轨接到「音频」，再接入 MiniMax H3 的「音频 VAE」。已有 H3 音频潜空间或音视频联合潜空间时，可以直接接到「音频」。请让音频起点与输入画面的第 0 帧对齐，帧率使用 24 帧/秒。音轨过长会截去多余部分，音轨提前结束时，剩余画面按静音处理。
+
+节点按裁片对应的原片时间截取声音，包括窗口边界借用的上下文帧。采样时锁定音频，只重绘画面。同一时刻的所有人脸都会收到同一句对白，听话的人也可能跟着动嘴。节点不判断说话人，无法保证口型完全同步。需要只引导一个人时，本次只选择此人的脸。节点输出仍是图像，保存成片时请把原音轨另接到「创建视频」。
+
 ## 一镜到底时的尺寸过渡
 例如，镜头推近时，入选的人脸轨迹会按设定的降噪强度修到最后一个尺寸合格的帧。脸框长边超过 `最大尺寸` 后，H3 才在随后仍有检测的超限帧中逐渐减弱修复。镜头拉远时，H3 会在脸框恢复合格之前的超限帧中逐渐提高修复强度。如果只是短暂超限，两侧过渡在同一帧相遇，就取较高的修复强度。`时间过渡帧数` 默认 8，24 fps 下每侧最长约三分之一秒。设为 0 时，超限帧直接使用原画面。
 
 过渡只使用原片已有的帧，输出时长不变。蒙版自然出现或消失、切镜、长轨迹拆分采样窗口，都不会触发尺寸过渡。主体蒙版有无参考图都采用相同的尺寸过渡规则。接入参考图时，仍按主体编号配对。
 
 ## 提示词怎么写
-默认提示词以原片中可见的细节为依据。物体的纹理随表面移动或弯曲，人脸沿用原来的表情、视线和口型，手指沿用原来的手势和接触位置。修复区域的光照、焦点和运动模糊也跟随原镜头。提示词沿用 H3 的三个字段，画面描述写在 `integrated_multimodal_description`，静音的 `overall_soundscape` 和 `non_diegetic_music` 均为 `N/A`。
+默认提示词以原片中可见的细节为依据。物体的纹理随表面移动或弯曲，人脸沿用原来的表情、视线和口型，手指沿用原来的手势和接触位置。修复区域的光照、焦点和运动模糊也跟随原镜头。画面描述写在 `integrated_multimodal_description`，声音字段 `overall_soundscape` 和 `non_diegetic_music` 默认为 `N/A`，不影响已接入音频的锁定。
 
 需要指定新内容时，保留三个字段，在第一项写清主体及其动作。
 
@@ -416,20 +434,22 @@ non_diegetic_music: N/A
 ## 原理
 1. 蒙版里每一块独立的区域单独处理。在同一镜头内按位置和大小逐帧跟随，所以只出现两秒的东西，后面的画面不受影响。被遮挡不超过一秒，会重新接上。
 2. 每块区域一个裁切框，框保持不动，区域快到框边时才移动：模型会把移动的框当成镜头在动，周围画面就会抖。推镜时框跟着变大。裁切后放大到 `精修尺寸`，不带引导重画。和 Set Latent Noise Mask 一样，只重画蒙版附近的区域，框里其余部分保持不变，给模型作参照。`合并尺寸` 为 0 时，H3 对每个裁片的每个时间窗口单独采样。设为正值时，同时出现的相邻区域可以共用裁切框，前提是能节省计算并保留各自的参考范围与放大倍数。H3 还可以把条件兼容的裁片首尾相接，一次采样。这样能减少调用次数，前后裁片的画面也可能相互影响。
-3. 回贴前，节点将原片和重绘片段按宽高各缩到四分之一，减去局部平均亮度、补偿对比度，再比较蒙版内的结构。合并区域各自判断。如果整窗各区域的均方根差均在 8 位亮度的一级以内，直接保留生成位置。检测到结构变化时，普通区域各自逐帧试算平移和等比缩放。主体会检查整窗。如果边缘校正量或相邻帧的校正量变化超过精修画布短边的 1.25%（精修 480 时为 6 像素），或缩放超过 5%，整窗保留生成位置。长片拆窗时，已接受的主体校正在窗口交界处逐渐收至零。
+3. 贴回前，节点先将宽高各缩至四分之一，逐个检查蒙版内的结构变化。需要对齐时，先滤除缓慢变化的明暗，再用局部细节估计平移和等比缩放。对齐整张脸时，会降低说话、眨眼等局部变化对位置估算的影响。纹理不足、校正量小于 0.05 像素或校正后匹配度未改善时，保留生成位置。滤除明暗只用于估算位置，实际变换使用解码后的彩色画面。主体会检查整窗。如果边缘校正量或相邻帧的校正量变化超过精修画布短边的 1.25%（精修 480 时为 6 像素），或缩放超过 5%，整窗保留生成位置。长片拆窗时，已接受的主体校正在窗口交界处逐渐收至零。
 4. 外扩先确定采样使用的轮廓和贴回的外边界。开启采样羽化后，每个视频潜空间格子按其覆盖的像素和原片帧计算平均重绘强度。每一步采样按该权重在边缘保留部分原片信息，可在「精修片段」查看解码结果。
-5. 对齐裁片后，贴回羽化从外扩后的轮廓向内混合精修画面与原片。设为 0 时直接贴到外扩边界。请在最终的「图像」输出查看贴回效果。旧工作流只有一项羽化时，贴回羽化会设为 -1，随采样羽化联动。
+5. 对齐裁片后，贴回羽化从外扩后的轮廓向内混合精修画面与原片。设为 0 时直接贴到外扩边界。采样羽化和贴回羽化独立设置，需要相同宽度时，手动填入相同数值即可。请在最终的「图像」输出查看贴回效果。
 
 在 `mask` 模式下，外扩为 0 时采样羽化向内过渡，外扩大于 0 时采样的高斯过渡可以跨过外扩边界，贴回羽化始终向内过渡。两项羽化都为 0 时，硬边采样以潜空间单元为单位，贴回蒙版按原片的亚像素坐标重采样，个别边缘像素仍可能只有部分不透明度。
 
 远景小脸可以使用设定的完整参考范围。节点比较整条轨迹所需裁框高度的最大值与第 10 百分位。最大值高出 35% 以上时，取景随时间平滑缩放，能兼顾前段远景和持续较久的近景。单个区域的参考范围大于 1.5 时，如果原裁框放大到画布所需的倍率降到 2 倍以下，取景便逐渐收紧。蒙版边缘轻微移动时，裁框中心可在容纳完整贴回边缘的范围内保持稳定。如果主体及其贴回边缘已经超过画布，则保留其可见范围并缩放。最大尺寸按每块原片蒙版的长边筛选。
 
-同一镜头内连续修复的区域，最多可在一个采样窗口中处理 362 帧（按 24 fps 约为 15 秒）。例如，一条 294 帧的人脸轨迹会从头到尾一次采样。更长的轨迹会拆分为多个窗口。窗口越长，采样所需的内存和显存越多。
+同一镜头内连续修复的区域，最多可在一个采样窗口中处理 362 帧（按 24 fps 约为 15 秒）。更长的轨迹会拆窗。当 H3 补帧空间足够时，相邻窗口共用 2 帧或 4 帧真实画面，分别对齐同一帧的两份结果再融合。采样步数和输出时长保持不变。
 
 KSamplerSelect 和 Manual Sigmas 的接法与自定义采样器相同。
 
 ## 耗时
-在一段 768p、243 帧、有 22 个裁切框的样片上，精修尺寸设为 448 时，两步采样共耗时 268 秒，其中 VAE 用了 116 秒，采样用了 107 秒。VAE 按 256 像素分块处理，相邻块至少重叠 64 像素。横向两块可覆盖 448 像素，三块可覆盖 640 像素，四块可覆盖 832 像素。精修尺寸设为 512 时，同一段片子耗时 425 秒，人脸效果相近。连通区域在 CPU 上识别。裁切、羽化、对齐和回贴在 GPU 上分批完成，显存不足时可回退到 CPU。
+在 CUDA 上使用标准 FP16 H3 视频 VAE 时，如果采用 272 像素分块能让分块总面积至少减少 20%，节点会自动切换。以 480 × 480 的画布为例，分块数从 9 块减至 4 块，画布尺寸不变，相邻块仍至少重叠 64 像素。单块显存占用略高，显存不足时会按原来的 256 像素分块重试。分块位置变化可能让相同种子下的细节略有差异。其他节点共用的 VAE 和参考图编码不受影响。
+
+各独立区域仍按设定步数分别采样。快速预览时可尝试将精修尺寸设为 448、参考范围设为 2.3。取景范围变小也会影响生成结果。
 
 主图像输出保留输入的尺寸和数据类型。float32 的 RGB 帧每像素占 12 字节。节点在首次回贴时分批复制原片，大尺寸 CPU 输出会先请求 ComfyUI 回收可用缓存。内存需要同时容纳输入和输出。
 
@@ -437,7 +457,9 @@ KSamplerSelect 和 Manual Sigmas 的接法与自定义采样器相同。
 
 要保存左右对照视频，可以将两路片段直接接入“图像拼接”，间距设为 0，再接“创建视频”和“保存视频”。同一对裁片尺寸相同，Arbor 执行时会跳过这次重复缩放。
 
-首次运行即使只接成片，节点也会把原片段和解码后的精修片段保存在 CPU 内存中。在支持缓存扩展的 ComfyUI 版本上，当前局部重绘节点会单独保留最近一次生成的裁片。即使 ComfyUI 因内存压力回收了整片的重绘结果，之后接任一局部端口并执行工作流，仍可直接取回同一次生成的画面。裁片缓存复用已有张量，无需再复制整片。改变种子等输入会请求新的生成，重启 ComfyUI 或清理内存会释放裁片。旧版 ComfyUI 依赖原生缓存；关闭缓存后，每次执行都需要重新计算。
+固定种子，只改「贴回羽化」，再运行工作流查看「图像」输出。缓存可用时，节点会复用裁片进行对齐和贴回，跳过 H3 采样和 VAE 解码。修改采样羽化、蒙版、音频或种子会重新采样。
+
+首次运行即使只接成片，节点也会把原片段和解码后的精修片段保存在 CPU 内存中。在支持缓存扩展的 ComfyUI 版本上，当前局部重绘节点会单独保留最近一次生成的裁片。即使 ComfyUI 因内存压力回收了整片的重绘结果，之后接任一局部端口并执行工作流，仍可直接取回同一次生成的画面。裁片缓存复用已有张量，无需再复制整片。重启 ComfyUI 或清理内存会释放裁片。旧版 ComfyUI 依赖原生缓存；关闭缓存后，每次执行都需要重新计算。
 
 两路均使用半精度（float16）保存 RGB 像素，每对片段合计占用 `裁片宽 × 裁片高 × 帧数 × 12` 字节。以 768 × 768、24 帧为例，一对片段占 162 MiB 内存。修复多个区域时，将各对片段的大小相加。
 

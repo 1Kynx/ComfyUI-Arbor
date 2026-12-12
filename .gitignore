@@ -5,3 +5,11 @@ __pycache__/
 !/tests/test_rebatch.py
 !/tests/test_rebatch_h3.py
 !/tests/test_h3_stream_decode.py
+!/tests/test_region_blending.py
+!/tests/test_region_audio.py
+!/tests/test_region_widget_migration.mjs
+!/tests/test_region_vae.py
+!/tests/test_region_windows.py
+!/tests/test_region_rewire.py
+!/tests/test_region_compare_prompt.py
+!/tests/test_region_overlap.py

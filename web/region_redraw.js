@@ -49,18 +49,12 @@ function restoreWidgets(data, widgets) {
     if (newOrder || minPort >= 0 || Object.hasOwn(named, "min_frames") || ["mask", "bbox"].includes(values[order.indexOf("paste") + 1])) {
       order.splice(order.indexOf(newOrder ? "paste" : "max_size"), 0, "min_frames");
     }
-    // Both independent-feather layouts append it after temporal_blend. A boolean in the
-    // same position is an older alignment switch and must never become an opacity.
+    // A boolean at this position is a removed alignment switch.
     if (values.length === order.length + 1 && typeof values.at(-1) === "number") order.push("image_feather");
   }
   const saved = Object.fromEntries(order.slice(0, values.length).map((name, i) => [name, values[i]]));
   Object.assign(saved, named);
-  // Sparse older saves could omit controls that still had their former defaults.
-  saved.grow ??= .10;
-  saved.feather ??= .10;
-  // Absent on single-feather workflows. Keep following the sampling control, even if wired.
-  saved.image_feather ??= -1;
-  if (data.widgets_values_named) data.widgets_values_named = { ...named, image_feather: saved.image_feather };
+  if (data.widgets_values_named) data.widgets_values_named = named;
   data.widgets_values = widgets.filter(w => w.serialize !== false).map(w => saved[w.name] ?? w.value);
 }
 
@@ -74,7 +68,7 @@ app.registerExtension({
     // Nodes 2.0 places growing sockets among widget rows by their input slot indices.
     nodeData.input_order = {
       required: ["images", "model", "clip", "vae", "sampler", "sigmas"],
-      optional: ["masks", "subject_masks", "subject_references"],
+      optional: ["masks", "subject_masks", "subject_references", "audio", "audio_vae"],
     };
     const configure = nodeType.prototype.configure;
     nodeType.prototype.configure = function (data, ...args) {

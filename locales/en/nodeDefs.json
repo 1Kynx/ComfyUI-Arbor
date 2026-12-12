@@ -1677,6 +1677,14 @@
         "name": "subject_reference_9",
         "tooltip": "H3 encodes each picture with its native `max` reference size for the matching subject. The node passes your prompt as written. Use `<Picture 1>` to describe how the subject should use that picture. Larger references can increase sampling time."
       },
+      "audio": {
+        "name": "audio",
+        "tooltip": "Optional soundtrack starting at frame 0, or a MiniMax H3 audio or AV latent. All regions use the same timeline at 24 fps. Leave disconnected for silent sampling."
+      },
+      "audio_vae": {
+        "name": "audio VAE",
+        "tooltip": "Connect the MiniMax H3 audio VAE for raw AUDIO. A pre-encoded H3 latent needs no audio VAE."
+      },
       "sampler": {
         "name": "sampler",
         "tooltip": "From KSamplerSelect, as on a custom sampler. Tested with `lcm`."
@@ -1735,7 +1743,7 @@
       },
       "image_feather": {
         "name": "paste feather",
-        "tooltip": "Width of the blend back into the original pixels, measured inward from the grown outline as a fraction of region size. New nodes default to 0.05. Set 0 for a hard paste edge or -1 to follow sampling feather."
+        "tooltip": "Width of the blend back into the original pixels, measured inward from the grown outline as a fraction of region size. Range 0 to 0.5, default 0.05. Set 0 for a hard paste edge. With a fixed seed and cached crops, changing just this value skips sampling and VAE decoding."
       }
     },
     "outputs": {

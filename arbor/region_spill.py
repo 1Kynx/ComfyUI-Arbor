@@ -69,13 +69,14 @@ class RegionSpill:
         self.reserved = full_size if shutil.disk_usage(directory).free >= full_size + GIB else 0
 
     @classmethod
-    def for_images(cls, images):
-        if images.device.type != "cpu" or images.nbytes < GIB:
+    def for_images(cls, images, clip_bytes=0):
+        working = max(images.nbytes, clip_bytes)
+        if images.device.type != "cpu" or working < GIB:
             return None
         from comfy import model_management as mm
         import folder_paths
 
-        if mm.intermediate_device().type != "cpu" or mm.get_free_memory(images.device) >= 2 * images.nbytes + GIB:
+        if mm.intermediate_device().type != "cpu" or mm.get_free_memory(images.device) >= images.nbytes + working + GIB:
             return None
         directory = Path(folder_paths.get_temp_directory())
         try:
