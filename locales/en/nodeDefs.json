@@ -1435,7 +1435,7 @@
       },
       "tiles_x": {
         "name": "tiles_x",
-        "tooltip": "Tiles across. 0 = auto: the fewest tiles that keep each one about H3's native 768 × 1344 size. 1 with tiles_y 1 = off."
+        "tooltip": "Tiles across. Set both axes to 0 for automatic sizing. Short sparse-attention reference passes can use fewer tiles. Set both to 1 to disable splitting."
       },
       "tiles_y": {
         "name": "tiles_y",
@@ -1443,7 +1443,7 @@
       },
       "overlap": {
         "name": "overlap",
-        "tooltip": "Pixels that neighbouring tiles share. Their predictions are blended there, so the joins don't show. 128 is plenty; 0 leaves visible seams. 64 was a tenth quicker on a 2K refine and still seamless, half a dB further from an untiled run."
+        "tooltip": "Shared pixels between adjacent tiles. Start at 128. A smaller overlap saves work but gives moving subjects less shared context. A value of 0 can expose seams."
       },
       "guide_mask": {
         "name": "guide_mask",

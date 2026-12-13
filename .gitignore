@@ -2,6 +2,8 @@ __pycache__/
 *.pyc
 /tests/*
 !/tests/test_h3_windows.py
+!/tests/test_h3_tiles.py
+!/tests/test_h3_tile_positions.py
 !/tests/test_rebatch.py
 !/tests/test_rebatch_h3.py
 !/tests/test_h3_stream_decode.py

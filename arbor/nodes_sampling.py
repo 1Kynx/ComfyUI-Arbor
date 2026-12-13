@@ -10,6 +10,8 @@
 import copy
 import logging
 import math
+import uuid
+from functools import lru_cache
 from time import perf_counter
 
 import torch
@@ -83,32 +85,55 @@ def _spans(size: int, n: int, overlap: int) -> list[tuple[int, int]]:
     """n spans of even length covering 0..size (latent units), neighbours sharing ~overlap."""
     if n <= 1 or size <= 2:
         return [(0, size)]
-    length = math.ceil((size + (n - 1) * overlap) / n)
-    length = min(size, length + length % 2)  # the DiT works on 2x2 patches
-    starts = [round(i * (size - length) / (n - 1)) for i in range(n)]
-    out = []
-    for s in starts:
-        s -= s % 2
-        span = (s, min(size, s + length))
-        if span not in out:
-            out.append(span)
-    return out
+    # Plan in whole DiT patches, including H3's padded last patch. Rounding
+    # the last start down on an odd grid used to leave a strip with no weight.
+    patches = (size + 1) // 2
+    length = min(patches, math.ceil((size + (n - 1) * overlap) / (2 * n)))
+    starts = [2 * round(i * (patches - length) / (n - 1)) for i in range(n)]
+    return [(s, min(size, s + 2 * length)) for s in dict.fromkeys(starts)]
 
 
-def auto_grid(h: int, w: int, overlap: int) -> tuple[int, int]:
+def auto_grid(h: int, w: int, overlap: int, *, fits=None) -> tuple[int, int]:
     """(tiles down, tiles across): the fewest tiles that keep every tile within H3's native canvas."""
     best = None
     for ty in range(1, 7):
         for tx in range(1, 7):
             th = max(b - a for a, b in _spans(h, ty, overlap))
             tw = max(b - a for a, b in _spans(w, tx, overlap))
-            too_big = th * tw > NATIVE_LATENT_AREA or max(th, tw) > 2 * min(th, tw)  # H3 canvases are <= 1:1.75
+            within_area = th * tw <= NATIVE_LATENT_AREA or (fits is not None and fits(th, tw))
+            too_big = max(th, tw) > 2 * min(th, tw) or not within_area
             if too_big and (ty, tx) != (6, 6):
                 continue
             key = (ty * tx, abs(math.log(th / tw)))  # fewest tiles, then the least stretched (H3 trains near 1:1.75)
             if best is None or key < best[0]:
                 best = (key, (ty, tx))
     return best[1]
+
+
+def _sparse_grid(payload, full, overlap):
+    """Try fewer model calls when a synchronized IC reference fits the measured sparse-attention budget."""
+    t, h, w = full
+    layout = payload.get("layout")
+    refs = payload.get("refs") or ()
+    if (len(refs) != 1 or payload.get("keyframes") or h % 2 or w % 2
+            or tuple(getattr(layout, "signature", ())[1:4]) != full or not framed_like(refs[0], t, h, w)):
+        return None
+    rh, rw = refs[0]["latent"].shape[-2:]
+    # Count the entire prompt and audio even when a tile can omit vision tokens.
+    fixed = layout.seq_len - t * (h * w + rh * rw) // 4
+    if fixed < 0:
+        return None
+
+    def fits(th, tw):
+        # A non-integral reference boundary can add one patch on each axis.
+        ref_y = min(rh // 2, math.ceil(th * rh / (2 * h)) + 1)
+        ref_x = min(rw // 2, math.ceil(tw * rw / (2 * w)) + 1)
+        rows = fixed + t * (th * tw // 4 + ref_y * ref_x)
+        return rows <= 64 * 1024 and th * tw <= 96 * 168
+
+    candidate = auto_grid(h, w, overlap, fits=fits)
+    normal = auto_grid(h, w, overlap)
+    return candidate if math.prod(candidate) < math.prod(normal) else None
 
 
 def plan_tiles(h: int, w: int, tiles_y: int, tiles_x: int, overlap: int) -> list[tuple[int, int, int, int]]:
@@ -119,23 +144,53 @@ def plan_tiles(h: int, w: int, tiles_y: int, tiles_x: int, overlap: int) -> list
     return [(y0, y1, x0, x1) for y0, y1 in _spans(h, tiles_y, overlap) for x0, x1 in _spans(w, tiles_x, overlap)]
 
 
-def _ramp(lo: int, hi: int, size: int, feather: int) -> torch.Tensor:
-    """Blend weights along one axis of a tile, rising over `feather` from edges that are not the image border."""
-    n = hi - lo
-    r = torch.ones(n)
-    if feather <= 0:
-        return r
-    d = torch.arange(n, dtype=torch.float32)
-    if lo > 0:
-        r = torch.minimum(r, (d + 1) / (feather + 1))
-    if hi < size:
-        r = torch.minimum(r, (n - d) / (feather + 1))
-    return r
+def _ramp(n, left, right):
+    """Complementary raised cosines sampled at cell centres, including the last partial patch."""
+    weight = torch.ones(n, dtype=torch.float32)
+    for length, flip in ((left, False), (right, True)):
+        if length > 0:
+            ramp = torch.arange(length, dtype=torch.float32).add_(.5).mul_(math.pi / (2 * length)).sin_().square_()
+            if flip:
+                weight[-length:].mul_(ramp.flip(0))
+            else:
+                weight[:length].mul_(ramp)
+    return weight
 
 
-def tile_weights(box, h: int, w: int, feather: int) -> torch.Tensor:
+def tile_weights(box, h: int, w: int, feather: int, *, neighbours=None) -> torch.Tensor:
     y0, y1, x0, x1 = box
-    return _ramp(y0, y1, h, feather)[:, None] * _ramp(x0, x1, w, feather)[None, :]
+
+    def axis(lo, hi, size, spans):
+        length = hi - lo
+        if not feather:
+            return torch.ones(length)
+        if spans is None:
+            return _ramp(length, min(length, feather) if lo else 0, min(length, feather) if hi < size else 0)
+        left = max((b - lo for a, b in spans if a < lo), default=0)
+        right = max((hi - a for a, b in spans if a > lo), default=0)
+        return _ramp(length, left, right)
+
+    ys, xs = neighbours or (None, None)
+    return axis(y0, y1, h, ys)[:, None] * axis(x0, x1, w, xs)[None, :]
+
+
+def _tile_plan(h, w, tiles_y, tiles_x, overlap, feather):
+    boxes = plan_tiles(h, w, tiles_y, tiles_x, overlap)
+    if len(boxes) == 1:
+        return [(boxes[0], None)]
+    neighbours = {b[:2] for b in boxes}, {b[2:] for b in boxes}
+    total = torch.zeros(h, w, dtype=torch.float32)
+    plan = []
+    for box in boxes:
+        y0, y1, x0, x1 = box
+        weight = tile_weights(box, h, w, feather, neighbours=neighbours)
+        total[y0:y1, x0:x1] += weight
+        plan.append((box, weight))
+    if not (total > 0).all():
+        raise ValueError("H3 Tiled Refine: the tile grid does not cover the full latent.")
+    for (y0, y1, x0, x1), weight in plan:
+        weight.div_(total[y0:y1, x0:x1])
+    return plan
 
 
 SAME_FRAMING = 0.03  # a reference video this close to the video's shape, and as long, shows the same frame
@@ -148,7 +203,8 @@ def framed_like(ref: dict, latent_t: int, h: int, w: int) -> bool:
     z = ref.get("latent")
     if ref.get("kind") not in ("video", "video_audio") or z is None or z.dim() != 5:
         return False
-    return z.shape[2] == latent_t and abs((z.shape[4] / z.shape[3]) / (w / h) - 1) < SAME_FRAMING
+    return (ref.get("arbor_follows_window", True) and z.shape[2] == latent_t
+            and abs((z.shape[4] / z.shape[3]) / (w / h) - 1) < SAME_FRAMING)
 
 
 def ref_box(ref: dict, box, h: int, w: int) -> tuple[int, int, int, int]:
@@ -190,7 +246,11 @@ def crop_payload(payload: dict, box, guided: bool = True, full=None) -> dict:
         kf = dict(kf)
         if kf.get("latent") is not None:
             if guided:
-                kf["latent"] = kf["latent"][..., y0:y1, x0:x1]
+                # H3 pads the target to whole patches but patchifies the guides directly.
+                z = kf["latent"][..., y0:y1 + y1 % 2, x0:x1 + x1 % 2]
+                if z.shape[-2] % 2 or z.shape[-1] % 2:
+                    z = F.pad(z, (0, z.shape[-1] % 2, 0, z.shape[-2] % 2, 0, 0), mode="circular")
+                kf["latent"] = z
             else:
                 del kf["latent"]
                 if kf.get("audio_latent") is None:
@@ -239,7 +299,7 @@ def text_keep(tags: torch.Tensor, refs: list, box, full) -> torch.Tensor | None:
         if r.get("kind") == "image":
             owners.append(i)
         elif r.get("kind") in ("video", "video_audio"):
-            shown = math.ceil(ref_frames(r["latent_t"]) / (24 // QWEN_FPS))
+            shown = math.ceil(ref_frames(r.get("arbor_text_t", r["latent_t"])) / (24 // QWEN_FPS))
             owners += [i] * math.ceil(shown / QWEN_PAIR)
     if len(owners) != len(runs):
         return None
@@ -282,23 +342,29 @@ def mask_grid(mask, h: int, w: int) -> torch.Tensor:
     return torch.cat(out)
 
 
-def guide_keep(grid: torch.Tensor, latent, frame: int, box, margin: int = 1) -> torch.Tensor:
-    """Which tokens of one guide stay, in the model's row order (time, row, column): those the mask touches in the
-    pixel frames of their latent frame, grown by `margin` tokens."""
+def _guide_tokens(grid, count, frame, margin):
+    """Pool and dilate before slicing so a mask just over a tile edge has the same margin in both tiles."""
     from comfy.ldm.minimax.model import FRAME_PER_TOKEN
-    y0, y1, x0, x1 = box
-    g = grid[:, y0:y1, x0:x1]
-    last = g.shape[0] - 1
+    last = grid.shape[0] - 1
     frames, p = [], int(frame)
-    for j in range(latent.shape[2]):
+    for j in range(count):
         n = FRAME_PER_TOKEN[j % len(FRAME_PER_TOKEN)]
         lo = min(max(p, 0), last)
-        frames.append(g[lo:min(max(p + n, lo + 1), last + 1)].amax(0))
+        frames.append(grid[lo:min(max(p + n, lo + 1), last + 1)].amax(0))
         p += n
     m = F.max_pool2d(torch.stack(frames).float()[:, None], 2, 2, ceil_mode=True)  # 2x2 latent cells per token
     if margin > 0:
         m = F.max_pool2d(m, 2 * margin + 1, 1, margin)
-    return m.reshape(-1) > 0.5
+    return m[:, 0] > 0.5
+
+
+def _token_slice(grid, box):
+    y0, y1, x0, x1 = box
+    return grid[:, y0 // 2:(y1 + 1) // 2, x0 // 2:(x1 + 1) // 2].reshape(-1)
+
+
+def guide_keep(grid: torch.Tensor, latent, frame: int, box, margin: int = 1) -> torch.Tensor:
+    return _token_slice(_guide_tokens(grid, latent.shape[2], frame, margin), box)
 
 
 def rows_of(latent: torch.Tensor) -> int:
@@ -329,8 +395,9 @@ def place(layout, latents: list, places: list, th: int, tw: int) -> None:
         t, nh, nw = z.shape[2], z.shape[3] // 2, z.shape[4] // 2
         if b - a != t * nh * nw:
             raise ValueError("an H3 reference does not have the rows of its latent")
-        ys, xs = torch.meshgrid(_axis(th, area, at[0], at[1], nh), _axis(tw, area, at[2], at[3], nw), indexing="ij")
-        layout.position_ids[a:b, 1:] = torch.stack([ys.reshape(-1), xs.reshape(-1)], -1).repeat(t, 1)
+        grid = layout.position_ids[a:b].view(t, nh, nw, 3)
+        grid[..., 1] = _axis(th, area, at[0], at[1], nh)[:, None]
+        grid[..., 2] = _axis(tw, area, at[2], at[3], nw)
 
 
 def repack(layout, keeps: list):
@@ -391,7 +458,48 @@ def install_row_filter(diffusion_model) -> bool:
     return True
 
 
-def packed(payload: dict, text_len: int, size, audio_t: int, keeps: list, places: list) -> dict:
+def _position_tile(layout, latents, places, box, full, text_rows, refs):
+    """Keep the original H3 coordinate system even when a tile drops most of the reference and text rows."""
+    _, h, w = full
+    h, w = h + h % 2, w + w % 2
+    y0, y1, x0, x1 = box
+    th, tw = y1 - y0, x1 - x0
+    target = (y0 / h, (y1 + th % 2) / h, x0 / w, (x1 + tw % 2) / w)
+    positions = layout.position_ids
+    if text_rows is not None:
+        # Text stays at its original indices. The reference/target timeline
+        # still starts after the complete prompt, including the omitted rows.
+        n = layout.signature[0]
+        positions[:n, 0] = text_rows.nonzero().flatten().to(positions)
+        positions[n:, 0].add_(text_rows.numel() - n)
+
+    guides = sum(kind == "cond" for _, _, kind in layout.segments)
+    spatial = [target] * guides
+    for p in places[guides:]:
+        spatial.append(None if p is None else ((y0 + p[0] * th) / h, (y0 + p[1] * th) / h,
+                                                 (x0 + p[2] * tw) / w, (x0 + p[3] * tw) / w))
+    place(layout, latents, spatial, h, w)
+    area = math.sqrt(h * w)
+    xs = _axis(w, area, 0., 1., w // 2)
+    ys = _axis(h, area, 0., 1., h // 2)
+    ref_audio = iter(r for r in refs if r.get("ref_audio_t", 0))
+    for a, b, kind in layout.segments:
+        if kind == "video":
+            grid = positions[a:b].view(full[0], (th + 1) // 2, (tw + 1) // 2, 3)
+            grid[..., 1] = ys[y0 // 2:(y1 + 1) // 2, None]
+            grid[..., 2] = xs[x0 // 2:(x1 + 1) // 2]
+        elif kind in SOUND:
+            axis = xs
+            if kind == "ref_audio":
+                ref = next(ref_audio)
+                if ref["kind"] == "video_audio":
+                    rw = ref["latent_w"]
+                    axis = _axis(rw, math.sqrt(rw * ref["latent_h"]), 0., 1., rw // 2)
+            positions[a:(a + b) // 2, 2] = axis[0]
+            positions[(a + b) // 2:b, 2] = axis[-1]
+
+
+def packed(payload: dict, text_len: int, size, audio_t: int, keeps: list, places: list, *, coordinates=None) -> dict:
     """The payload of a video of size (latent frames, height, width) with a layout of its own: conditioning put where
     it lies (place) and rows left out (repack). keeps and places have one entry per conditioning latent, in the
     payload's order."""
@@ -400,9 +508,12 @@ def packed(payload: dict, text_len: int, size, audio_t: int, keeps: list, places
     h, w = h + h % 2, w + w % 2  # as the model pads it, to whole patches
     layout = PackedLayout(text_len, t, h, w, audio_t, keyframes=payload.get("keyframes"), refs=payload.get("refs"))
     latents = payload["cond_video_latents"]
-    if any(p is not None for p in places):
-        place(layout, latents, places, h, w)
+    if coordinates is not None:
+        _position_tile(layout, latents, places, *coordinates)
     out = dict(payload)
+    if all(k is None for k in keeps):
+        out["layout"] = layout
+        return out
     out["layout"], left = repack(layout, keeps)
     out["cond_video_latents"] = [latents[j] for j in left]
     if any(keeps[j] is not None for j in left):
@@ -445,23 +556,34 @@ def _sample_stats(executor, *args, **kwargs):
 
 
 def _prepare_guide_windows(executor, model, *args, **kwargs):
-    """Sequential warmup runs without transformer_options.context_window. Carry its origin
-    alongside the native windowed payload. Install on this run's handler only, in either node order."""
+    """Keep the original Qwen presentation and guide-mask origin across both native window modes."""
     options = kwargs.get("model_options") or {}
     handler = options.get("context_handler")
-    if getattr(handler, "sequential_steps", 0) > 0:
+    if handler is not None and hasattr(handler, "cond_retain_index_list"):
         from comfy import patcher_extension
         from comfy.context_windows import IndexListCallbacks
 
         retain = handler.cond_retain_index_list
 
         def resize(key, value, window, x, device, _conds):
-            if key != "minimax_payload" or not value.cond.get("keyframes"):
+            if key != "minimax_payload":
                 return None
             resized = model.model.resize_cond_for_context_window(
                 key, value, window, x, device, retain_index_list=retain)
+            # With only unrelated motion references, H3 leaves the payload alone.
+            # A reference as long as one window is still shorter than the source.
+            if resized is None and any(r.get("kind") in ("video", "video_audio") for r in value.cond.get("refs") or ()):
+                resized = value
             if resized is not None:
-                return resized._copy_with({**resized.cond, "arbor_guide_frame_offset": _window_origin(window)})
+                data = {**resized.cond, "arbor_guide_frame_offset": _window_origin(window)}
+                # The native handler slices a synchronized reference latent, but the
+                # text encoder's picture blocks still describe the entire reference.
+                if data.get("refs"):
+                    data["refs"] = [
+                        dict(r, arbor_text_t=old["latent_t"], arbor_follows_window=old["latent_t"] == window.total_frames)
+                        if old.get("kind") in ("video", "video_audio") else r
+                        for old, r in zip(value.cond["refs"], data["refs"], strict=True)]
+                return resized._copy_with(data)
 
         handler = options["context_handler"] = copy.copy(handler)
         handler.callbacks = patcher_extension.copy_nested_dicts(handler.callbacks)
@@ -470,16 +592,67 @@ def _prepare_guide_windows(executor, model, *args, **kwargs):
     return executor(model, *args, **kwargs)
 
 
+def _tile_options(c, full, box):
+    """Keep per-branch attention statistics tied to the same tile over successive steps."""
+    opts = c.get("transformer_options", {})
+    ids = opts.get("uuids")
+    if not ids:
+        return opts.copy()
+    payload = c.get("minimax_payload") or {}
+    origin = payload.get("arbor_guide_frame_offset")
+    if origin is None:
+        origin = _window_origin(opts.get("context_window"))
+    key = repr((full, box, origin))
+    # One UUID per conditioning branch. Extra list entries would change batch partitioning.
+    return {**opts, "uuids": [uuid.uuid5(u, key) if isinstance(u, uuid.UUID) else (u, key) for u in ids]}
+
+
+def _tile_input(streams, box):
+    """Pack a strided video crop and the shared audio directly into one allocation."""
+    y0, y1, x0, x1 = box
+    parts = [streams[0][..., y0:y1, x0:x1], *streams[1:]]
+    b = parts[0].shape[0]
+    sizes = [p.numel() // b for p in parts]
+    out = parts[0].new_empty((b, 1, sum(sizes)))
+    for dst, src in zip(out.split(sizes, dim=-1), parts):
+        dst.view_as(src).copy_(src)
+    return out, [p.shape for p in parts]
+
+
+def _layout_key(box, full, audio_t, text_len, rows, payload):
+    """Only geometry goes into PackedLayout. Never retain an encoding, an input latent or a model."""
+    refs = tuple((r["kind"], r.get("latent_t"), r.get("latent_h"), r.get("latent_w"),
+                  r.get("ref_audio_t"), framed_like(r, *full)) for r in payload.get("refs") or ())
+    kfs = tuple((kf["resolved_frame_index"],
+                 kf["latent"].shape[2] if kf.get("latent") is not None else None,
+                 kf["audio_latent"].shape[-1] if kf.get("audio_latent") is not None else None)
+                for kf in payload.get("keyframes") or ())
+    return box, full, audio_t, text_len, None if rows is None else rows.numpy().tobytes(), refs, kfs
+
+
 def make_wrapper(tiles_y: int, tiles_x: int, overlap: int, feather: int, previous=None, guide_mask=None,
-                 margin: int = 1):
+                 margin: int = 1, *, sparse_auto=False):
     """model_function_wrapper: run each model call tile by tile and blend the denoised predictions. With a guide mask,
     only the guide tokens inside it go in: a tile it misses runs without the guide, a tile it touches with part of
     it. A reference video framed like the video is cut to each tile, with what the text says of it, and put at the
     positions of where it lies in the tile."""
     from comfy.model_management import throw_exception_if_processing_interrupted
-    from comfy.utils import pack_latents, unpack_latents
-    announced, grids = set(), {}
-    packing = True  # False once H3's packing turns out not to be what this was written for: stock packing from then on
+    from comfy.utils import unpack_latents
+    announced = set()
+    layouts = {}
+
+    @lru_cache(maxsize=2)
+    def plans(h, w, device, ny, nx):
+        return [(box, weight.to(device) if weight is not None else None)
+                for box, weight in _tile_plan(h, w, ny, nx, overlap, feather)]
+
+    @lru_cache(maxsize=1)
+    def grid(h, w):
+        return mask_grid(guide_mask, h, w)
+
+    @lru_cache(maxsize=16)
+    def guide(h, w, count, frame):
+        return _guide_tokens(grid(h, w), count, frame, margin)
 
     def run(apply_model, x, t, c, args):
         if previous is not None:
@@ -494,7 +667,6 @@ def make_wrapper(tiles_y: int, tiles_x: int, overlap: int, feather: int, previou
     def tile_conds(c, box, full, audio_t, counts):
         """What one tile's conds differ in from the whole video's: its payload, and its text if part of that is left
         out. full is the whole video's latent size (frames, height, width)."""
-        nonlocal packing
         payload = c.get("minimax_payload")
         if not isinstance(payload, dict):
             return {}
@@ -504,21 +676,24 @@ def make_wrapper(tiles_y: int, tiles_x: int, overlap: int, feather: int, previou
         whole = size == full
         refs = payload.get("refs") or []
         framed = [not whole and framed_like(r, t, h, w) for r in refs]  # the references cut to this tile
-        tile = payload if whole else crop_payload(payload, box, full=full)
+        pad_guide = whole and (h % 2 or w % 2) and payload.get("keyframes")
+        tile = payload if whole and not pad_guide else crop_payload(payload, box, full=full)
         out = {"minimax_payload": tile}
         text, tags = c.get("c_crossattn"), payload.get("text_token_tags")
+        text_rows = None
         if any(framed):
             videos = [f for r, f in zip(refs, framed) if r.get("kind") in ("video", "video_audio")]
             say("refs", "<Video %s> has the video's framing and is cropped to each tile",
                 ">, <Video ".join(str(i + 1) for i, f in enumerate(videos) if f))  # numbered as the prompt does
             if torch.is_tensor(tags) and torch.is_tensor(text) and tags.numel() == text.shape[1]:
-                keep = text_keep(tags.cpu(), refs, box, full)
-                if keep is not None:
-                    text = out["c_crossattn"] = text[:, keep.to(text.device)]
-                    tile["text_token_tags"] = tags.reshape(-1)[keep.to(tags.device)].reshape(*tags.shape[:-1], -1)
-                    counts[2] += int(keep.sum())
-                    counts[3] += keep.numel()
-        if not packing or not torch.is_tensor(text):
+                text_rows = text_keep(tags.cpu(), refs, box, full)
+                if text_rows is not None:
+                    indices = text_rows.nonzero().flatten()
+                    text = out["c_crossattn"] = text.index_select(1, indices.to(text.device))
+                    tile["text_token_tags"] = tags.reshape(-1).index_select(0, indices.to(tags.device)).reshape(*tags.shape[:-1], -1)
+                    counts[2] += indices.numel()
+                    counts[3] += text_rows.numel()
+        if not torch.is_tensor(text):
             return out
         try:
             keyframes = [kf for kf in tile.get("keyframes") or [] if kf.get("latent") is not None]
@@ -528,73 +703,127 @@ def make_wrapper(tiles_y: int, tiles_x: int, overlap: int, feather: int, previou
             if len(places) != len(keeps):
                 raise ValueError("H3 conditioning does not match its latents")
             if guide_mask is not None and keyframes:
-                if (h, w) not in grids:
-                    grids[(h, w)] = mask_grid(guide_mask, h, w)
                 origin = payload.get("arbor_guide_frame_offset")
                 if origin is None:
                     origin = _window_origin(c.get("transformer_options", {}).get("context_window"))
                 for j, kf in enumerate(keyframes):
                     frame = origin + kf.get("resolved_frame_index", 0)
-                    k = guide_keep(grids[(h, w)], kf["latent"], frame, box, margin)
+                    k = _token_slice(guide(h, w, kf["latent"].shape[2], frame), box)
                     counts[0] += int(k.sum())
                     counts[1] += k.numel()
                     keeps[j] = None if bool(k.all()) else k
-            placed = any(p is not None for p in places)
             unguided = bool(keyframes) and all(k is not None and not bool(k.any()) for k in keeps[:len(keyframes)])
-            if unguided and not placed:  # the mask leaves this tile no guide: H3's own packing, without one
-                out["minimax_payload"] = crop_payload(tile, (0, size[1], 0, size[2]), False)
-            elif placed or any(k is not None for k in keeps):
-                out["minimax_payload"] = packed(tile, int(text.shape[1]), size, audio_t, keeps, places)
+            if unguided:
+                tile = out["minimax_payload"] = crop_payload(tile, (0, size[1], 0, size[2]), False)
+                keeps, places = keeps[len(keyframes):], places[len(keyframes):]
+            if not whole or any(k is not None for k in keeps):
+                # Masked guides can select different rows in every time window.
+                # In the usual reference-video pass, reuse CPU positions across steps.
+                key = None
+                if not whole and not (guide_mask is not None and keyframes):
+                    key = _layout_key(box, full, audio_t, text.shape[1], text_rows, payload)
+                    if key in layouts:
+                        tile["layout"] = layouts[key]
+                        return out
+                result = packed(tile, int(text.shape[1]), size, audio_t, keeps, places,
+                                coordinates=None if whole else (box, full, text_rows, refs))
+                out["minimax_payload"] = result
+                if key is not None:
+                    layout = result["layout"]
+                    # The next step visits tiles in the same order. Evicting the oldest
+                    # on a miss drops the next tile and can force a full rebuild every
+                    # step. Keep the layouts that fit (at most 33 bytes per CPU row).
+                    if (layout.position_ids.device.type == "cpu" and len(layouts) < 24
+                            and layout.seq_len + sum(v.seq_len for v in layouts.values()) <= 512_000):
+                        layouts[key] = layout
         except Exception as e:  # H3 changed under us: refine with the stock packing rather than fail
-            log.warning("H3 Tiled Refine: H3 does not pack as expected, so tiles are left to its own packing: the "
-                        "whole guide in every tile, references where it puts them (%s)", e)
-            packing = False
+            if "packing" not in announced:
+                announced.add("packing")
+                log.warning("H3 Tiled Refine: using native layout for incompatible tile conditioning (%s)", e)
         return out
 
     def wrapper(apply_model, args):
+        nonlocal sparse_auto
         x, t, c = args["input"], args["timestep"], args["c"]
         shapes = c.get("latent_shapes")
         if shapes is None or len(shapes) < 2:
             return run(apply_model, x, t, c, args)
+        if sparse_auto and tiles_x == tiles_y == 0:
+            faster = _sparse_grid(c.get("minimax_payload") or {}, tuple(shapes[0][-3:]), overlap)
+            if faster is not None:
+                try:
+                    return sample_tiles(apply_model, args, *faster)
+                except RuntimeError as error:
+                    from comfy import model_management as mm
+                    mm.raise_non_oom(error)
+                    sparse_auto = False
+                # The failed call's traceback must release its activations before retrying.
+                mm.soft_empty_cache()
+                log.warning("H3 Tiled Refine: insufficient memory for larger tiles, retrying at native tile size")
+        return sample_tiles(apply_model, args, tiles_y, tiles_x)
+
+    def sample_tiles(apply_model, args, ny, nx):
+        x, t, c = args["input"], args["timestep"], args["c"]
+        shapes = c["latent_shapes"]
         streams = unpack_latents(x, shapes)
         video = streams[0]
         h, w = video.shape[-2:]
         full, audio_t = (video.shape[2], h, w), int(shapes[1][-1])
-        boxes = plan_tiles(h, w, tiles_y, tiles_x, overlap)
+        plan = plans(h, w, video.device, ny, nx)
         counts = [0, 0, 0, 0]  # guide tokens kept, of; text rows kept, of
 
         def report():
-            say((h, w), "%dx%d px in %d tiles of up to %dx%d px%s%s", w * 16, h * 16, len(boxes),
-                max(b[3] - b[2] for b in boxes) * 16, max(b[1] - b[0] for b in boxes) * 16,
+            say((h, w, len(plan)), "%dx%d px, tiles: %d, up to %dx%d px%s%s", w * 16, h * 16, len(plan),
+                max(b[3] - b[2] for b, _ in plan) * 16, max(b[1] - b[0] for b, _ in plan) * 16,
                 f", guide mask keeps {counts[0] / counts[1]:.0%} of the guide tokens" if counts[1] else "",
                 f", a tile keeps {counts[2] / counts[3]:.0%} of the text rows" if counts[3] else "")
 
-        if len(boxes) == 1:
-            conds = tile_conds(c, boxes[0], full, audio_t, counts)
+        if len(plan) == 1:
+            conds = tile_conds(c, plan[0][0], full, audio_t, counts)
             report()
             return run(apply_model, x, t, {**c, **conds}, args)
 
-        out_v = torch.zeros_like(video, dtype=torch.float32)
-        weight = torch.zeros(h, w, device=video.device)
-        rest = [torch.zeros_like(s, dtype=torch.float32) for s in streams[1:]]
-        for box in boxes:
+        # Accumulate into the final packed tensor. No second full-size video to concatenate.
+        result = torch.zeros_like(x, dtype=torch.float32)
+        outputs = unpack_latents(result, shapes)
+        missing = [None] * len(streams)
+        for box, wt in plan:
             throw_exception_if_processing_interrupted()  # a step is several model calls: let Cancel in between
             y0, y1, x0, x1 = box
-            xt, tshapes = pack_latents([video[..., y0:y1, x0:x1]] + list(streams[1:]))
-            ct = {**c, "latent_shapes": tshapes, **tile_conds(c, box, full, audio_t, counts)}
+            xt, tshapes = _tile_input(streams, box)
+            ct = {**c, "latent_shapes": tshapes, "transformer_options": _tile_options(c, full, box),
+                  **tile_conds(c, box, full, audio_t, counts)}
             if torch.is_tensor(c.get("denoise_mask")):
                 ct["denoise_mask"] = c["denoise_mask"][..., y0:y1, x0:x1]
-            pred = unpack_latents(run(apply_model, xt, t, ct, args), tshapes)
-            wt = tile_weights(box, h, w, feather).to(video.device)
-            out_v[..., y0:y1, x0:x1] += pred[0].float() * wt
-            weight[y0:y1, x0:x1] += wt
-            for acc, p in zip(rest, pred[1:]):
-                acc += p.float()  # audio is shared by every tile: average its predictions
-            del pred, xt, ct
+            raw = run(apply_model, xt, t, ct, args)
+            # A single invalid prediction can spoil every subsequent denoising step.
+            # Only materialise per-frame masks on a damaged tile, never clamp normal detail.
+            lo, hi = torch.aminmax(raw)
+            damaged = not bool(torch.isfinite(lo) & torch.isfinite(hi))
+            if damaged:
+                log.warning("H3 Tiled Refine: non-finite prediction in %s, using valid neighbours or input", box)
+            for i, pred in enumerate(unpack_latents(raw, tshapes)):
+                view = (..., slice(y0, y1), slice(x0, x1)) if i == 0 else (...,)
+                if damaged:
+                    invalid = ~torch.isfinite(pred).all(dim=1, keepdim=True)
+                    if missing[i] is None:
+                        missing[i] = torch.zeros_like(outputs[i][:, :1])
+                    missing[i][view].add_(invalid * wt if i == 0 else invalid)
+                    pred = pred.masked_fill(invalid, 0)
+                if i == 0:
+                    outputs[i][view].addcmul_(pred, wt)
+                else:
+                    outputs[i].add_(pred)
+            del pred, raw, xt, ct
         report()
-        out_v /= weight
-        rest = [r / len(boxes) for r in rest]
-        return pack_latents([out_v.to(video.dtype)] + [r.to(s.dtype) for r, s in zip(rest, streams[1:])])[0]
+        for i, (out, lost) in enumerate(zip(outputs, missing)):
+            if lost is not None:
+                remaining = (1 if i == 0 else len(plan)) - lost
+                out.div_(remaining.clamp_min(1e-6))
+                torch.where(remaining > 1e-6, out, streams[i].float(), out=out)
+            elif i:
+                out.div_(len(plan))
+        return result.to(x.dtype)
 
     return wrapper
 
@@ -610,10 +839,11 @@ class H3TiledRefine(IO.ComfyNode):
             "existing video; 1x1 = off.",
             [IO.Model.Input("model", tooltip="A MiniMax H3 model (after LoRAs and attention patches)"),
              IO.Int.Input("tiles_x", default=0, min=0, max=6,
-                          tooltip="Tiles across; 0 = auto (tiles about H3's native 768 x 1344 size)"),
+                          tooltip="Tiles across. Set both axes to 0 for automatic sizing. Short sparse-attention "
+                                  "reference passes can use fewer tiles."),
              IO.Int.Input("tiles_y", default=0, min=0, max=6, tooltip="Tiles down; 0 = auto"),
              IO.Int.Input("overlap", default=128, min=0, max=1024, step=32,
-                          tooltip="Pixels neighbouring tiles share; predictions are blended there"),
+                          tooltip="Shared pixels. Blend across the actual overlap on the H3 patch grid. Start at 128."),
              IO.Mask.Input("guide_mask", optional=True,
                            tooltip="Where the guide counts, frame by frame. Only the guide tokens inside it go in: "
                                    "the masked area follows the guide, the rest is redrawn freely (how freely "
@@ -633,7 +863,7 @@ class H3TiledRefine(IO.ComfyNode):
             log.warning("H3 Tiled Refine: dynamic VRAM is off, so every tile streams the weights again — "
                         "tiling saves memory but runs slower in this mode")
         m = model.clone()
-        from comfy.patcher_extension import WrappersMP
+        from comfy.patcher_extension import CallbacksMP, WrappersMP
         if not m.get_wrappers(WrappersMP.OUTER_SAMPLE, "arbor_h3_stats"):
             m.add_wrapper_with_key(WrappersMP.OUTER_SAMPLE, "arbor_h3_stats", _sample_stats)
         previous = m.model_options.get("model_function_wrapper")
@@ -641,9 +871,15 @@ class H3TiledRefine(IO.ComfyNode):
         if mask is not None and not install_row_filter(m.model.diffusion_model):
             log.warning("H3 Tiled Refine: this H3 build can't take a guide mask; every tile keeps the whole guide")
             mask = None
-        if mask is not None and mask.shape[0] > 1:
+        if not m.get_wrappers(WrappersMP.PREPARE_SAMPLING, "arbor_guide_mask"):
             m.add_wrapper_with_key(WrappersMP.PREPARE_SAMPLING, "arbor_guide_mask", _prepare_guide_windows)
-        m.set_model_unet_function_wrapper(make_wrapper(int(tiles_y), int(tiles_x), ov, ov, previous, mask))
+        # Manual grids are exact. Only expand automatic tiles on the tested
+        # CUDA dynamic-VRAM path with ComfyUI's native sparse attention patch.
+        sparse_auto = (tiles_y == tiles_x == 0 and mask is None and getattr(m, "is_dynamic", lambda: False)()
+                       and m.load_device.type == "cuda" and m.get_callbacks(CallbacksMP.ON_CLEANUP, "block_sparse_attention")
+                       and torch.cuda.get_device_properties(m.load_device).total_memory >= 15 * 2**30)
+        m.set_model_unet_function_wrapper(make_wrapper(int(tiles_y), int(tiles_x), ov, ov, previous, mask,
+                                                       sparse_auto=bool(sparse_auto)))
         return IO.NodeOutput(m)
 
 

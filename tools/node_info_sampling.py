@@ -52,29 +52,32 @@ The native H3 MT decoder blends five overlapping frames with the original VAE we
 node("Arbor_H3TiledRefine", en=dict(
     desc="Reduce memory use by sampling MiniMax H3 in overlapping spatial tiles and blending them at each step. Each tile covers the current time window. Guides, denoise masks and matching reference videos are cropped to the tile.",
     inputs={"model": "A MiniMax H3 model, after its LoRAs and attention patches (Chunk FeedForward, Block Sparse Attention).",
-            "tiles_x": "Tiles across. 0 = auto: the fewest tiles that keep each one about H3's native 768 × 1344 size. 1 with tiles_y 1 = off.",
+            "tiles_x": "Tiles across. Set both axes to 0 for automatic sizing. Short sparse-attention reference passes can use fewer tiles. Set both to 1 to disable splitting.",
             "tiles_y": "Tiles down. 0 = auto.",
-            "overlap": "Pixels that neighbouring tiles share. Their predictions are blended there, so the joins don't show. 128 is plenty; 0 leaves visible seams. 64 was a tenth quicker on a 2K refine and still seamless, half a dB further from an untiled run.",
+            "overlap": "Shared pixels between adjacent tiles. Start at 128. A smaller overlap saves work but gives moving subjects less shared context. A value of 0 can expose seams.",
             "guide_mask": "Where the guide counts, at any size, one mask per frame or one for all. The guide is a second copy of the video's tokens; only those inside the mask (grown by a token) go in. The masked area follows the guide; the rest keeps only what the start latent holds, so at high start noise it is redrawn (new faces, new detail) and at low noise it stays close. Fewer tokens run faster: with a third of the frame masked a step takes about half as long. For more margin than the one guide token (32 px) always kept around it, grow the mask first with Grow Mask. Not connected: the whole guide."},
     outputs=["The model, patched to sample in tiles. Connect it to the guider (BasicGuider)."],
     doc="""## What it is for
 Re-sampling an existing video at low denoise — detail repair, an upscale pass — so the result stays close to the original. The encoded original is the start latent, a few steps from sigma ≈ 0.5–0.7. That latent already fixes composition and motion, so every tile only has to add local detail.
 
 ## How it works
-At every model call the video latent is cut into overlapping tiles on H3's 2 × 2 patch grid. Each tile covers the current window, or the whole clip when context windows are off. Arbor crops the guide frames and denoise mask to each tile. H3 rebuilds the token layout for its size. The denoised predictions are blended back with feathered weights before the next step. Audio is shared by every tile and its predictions are averaged (lock it with a 0 noise mask to keep the original).
+Each tile covers the current time window. Arbor places video, guide and reference patches in the original frame's coordinates. The same point has the same position in both tiles. Audio covers the whole window and its predictions are averaged. Set the audio noise mask to 0 to keep the original soundtrack.
+
+H3 works in 2 × 2 latent patches. Arbor includes the final partial patch and blends predictions with complementary cosine weights across the actual overlap. If a tile returns NaN or infinity, valid neighbours supply the affected cells. Where none remain, Arbor keeps the input to that step and logs a warning.
 
 ## Using context windows
 Connect **MiniMax H3 Context Windows → Tiled Refine for MiniMax H3 → BasicGuider**. Either order of the two model patches works. ComfyUI first selects a time window, then Arbor tiles its frames. Supply the guide mask for the full clip, including when using sequential steps. Windows overlap in frames and tiles overlap in pixels. Each window runs once per tile at a joint sampling step.
 
-## Measured (124 frames, 9 guide frames, two steps)
-| Size | Untiled | Tiled | PSNR vs original |
-|---|---|---|---|
-| 1088 × 1920 | 99 s · 6.4 GB activations | 2 × 2: 77 s · 2.4 GB | 31.07 → 31.08 dB |
-| 1440 × 2560 | 251 s | 2 × 2: 152 s | 32.06 → 32.28 dB |
+## Choosing an overlap
+Start with 2 × 2 tiles and 128 px of overlap for a 2K refinement. A wider overlap gives adjacent tiles more context and costs more time.
 
-No seams in the overlap zones. At 2K the 2 × 2 tiles are about H3's native size, which is why they stay closer to the original than one big canvas.
+For a close-up, take the same short interval from the reference video and starting latent. Hold the seed, prompt and schedule fixed. Compare 2 × 2 against 1 × 1 without a guide mask, using 39 frames or 22 if memory is tight. If only the tiled result distorts the eyes or mouth, try a grid that keeps the face in one tile. For a centred portrait, one tile across and two down removes the vertical seam. Check where the horizontal seam falls. If the face still spans two tiles, compare 160 or 192 px of overlap.
 
 ## Auto tiles
+With both axes set to 0, Arbor can use fewer, larger tiles for a single synchronized reference video. This applies to dynamic VRAM on CUDA cards with at least 15 GiB of VRAM and native Model Sparse Attention, with a prebuilt H3 layout and no guide frames or guide mask. Arbor estimates the number of video, reference, prompt and audio tokens. Short clips can fit in a single pass. If the larger tiles run out of memory, Arbor retries with the standard grid.
+
+The standard grid at 128 px overlap is shown below.
+
 | Video | Auto grid |
 |---|---|
 | 768 × 1344 and smaller | 1 tile (off) |
@@ -89,43 +92,39 @@ No seams in the overlap zones. At 2K the 2 × 2 tiles are about H3's native size
 - Pair it with **Add Guide Frames for MiniMax H3** to anchor the original's frames; the guides are cropped to every tile.
 
 ## Reference pictures and videos
-From **MiniMax H3 Reference to Video**, reference pictures and videos have a canvas of their own and go to every tile whole. A reference video that shows the same frame as the video, as long and the same shape within 3%, is cut to each tile instead: that is how the IC refiner (Regenerate-2K-IC) and edits give their source, the draft as `<Video 1>`. Each tile then gets the matching part of the draft, not the whole of it. On a 2K IC refine of 124 frames in 2 × 2 tiles this took 565 s instead of 945 s, as sharp (10.74 against 10.83) and closer to the draft. A motion, camera or style reference of another shape or length still goes in whole, and costs a whole video's tokens in every tile: shrink or shorten it if it is slow.
+Connect the source video to **MiniMax H3 Reference to Video**. For a reference of the same duration and within 3% of the target aspect ratio, each tile uses the matching crop and the corresponding visual tokens in the prompt. The text keeps its original positions even across context windows. Other references go to each tile in full.
 
-Two more things follow that reference into a tile:
-
-- **What the text says of it.** The text encoder is shown the reference video as well, two frames a second, and its picture tokens sit among the prompt's own: 6000 of a tile's 59000 tokens for a 5 s draft, more for a longer one, and the same 6000 in every tile. A tile keeps the ones over its own part, about half the text in a 2 × 2 grid. The prompt itself stays whole.
-- **Where it lies.** The draft's grid is coarser than the video's and is cut out to whole patches, so the piece a tile gets reaches up to 5% past the tile. It is given the positions of where it really lies; H3 would otherwise read it as the tile exactly, a little off.
-
-The same 2K refine, three steps: sampling 355 s instead of 423 s, as sharp, as close to the draft (27.7 against 27.5 dB) and to an untiled run, and no seams.
-
-With core **Model Sparse Attention**, leave `sink_conditioning` on. It keeps the text and the references exact for every token, and that is most of the attention's work in a refine. Letting the reference be attended sparsely like the video was a tenth quicker in the same test, and came out 1 dB further from the draft.
+If lettering appears inside a tile, check the same frame in the source. When only a video is connected, try a short refinement prompt referring to `<Video 1>` and leave out references to disconnected images. Keep the first pass unchanged. With **Model Sparse Attention**, statistics are kept separately for each tile and time window. Bypass sparse attention in a separate short run to isolate its effect.
 """), zh=dict(
     name="MiniMax H3 分块精修",
     desc="把 MiniMax H3 每一步的画面切成重叠的空间块分别采样，每步羽化融合，降低显存。每块保留当前时间窗口内的全部帧，引导帧、去噪蒙版和同画面的参考视频按块同步裁剪。",
     inputs={"model": ("模型", "MiniMax H3 模型，接在 LoRA 和注意力补丁（Chunk FeedForward、Block Sparse Attention）之后。"),
-            "tiles_x": ("横向块数", "横向分几块。0 = 自动：每块约为 H3 原生 768 × 1344 尺寸时块数最少。与纵向都为 1 = 关闭。"),
+            "tiles_x": ("横向块数", "横向分几块。横纵均设为 0 时自动选择。短片接同步参考视频和稀疏注意力时可减少分块。横纵均设为 1 时关闭空间分块。"),
             "tiles_y": ("纵向块数", "纵向分几块。0 = 自动。"),
-            "overlap": ("重叠", "相邻块共享的像素，在这里融合预测，接缝看不出来。128 足够；0 会有明显接缝。2K 精修实测 64 快一成，仍然没有接缝，与不分块结果的差距大了 0.5 dB。"),
+            "overlap": ("重叠", "相邻块共享的像素数。建议先用 128。调小可减少计算，但运动主体跨块时可用的共同画面也会减少。设为 0 可能出现接缝。"),
             "guide_mask": ("引导蒙版", "引导在哪里起作用，尺寸不限，每帧一张或全部共用一张。引导是视频 token 的第二份拷贝，只有蒙版内（外扩一个 token）的那部分送进模型。蒙版内跟随引导；蒙版外只保留起始 latent 里的内容：起始噪声高时会重画（新的脸、新的细节），噪声低时变化不大。token 少了就更快：蒙版占画面三分之一时每步约省一半。蒙版周围固定多留一个引导 token（32 px）；要留更多就先接 Grow Mask 扩大蒙版。不接时用完整引导。")},
     outputs=[("模型", "按块采样的模型，接到引导器（BasicGuider）。")],
     doc="""## 用途
 在原视频基础上低去噪二次采样——细节修复、放大精修——结果尽量贴近原片。原片编码成起始 latent，从 sigma ≈ 0.5–0.7 采几步。构图和动作已经由 latent 决定，每块只需补局部细节。
 
 ## 原理
-每次模型调用，把视频 latent 按 H3 的 2 × 2 补丁网格切成重叠的块。每块包含当前窗口的全部帧，未开启上下文窗口时包含整段视频。Arbor 将引导帧和去噪蒙版裁到同一块，H3 按块的尺寸重建 token 布局。去噪预测按羽化权重融合，再进入下一步。音频是所有块共享的，预测取平均（用 0 噪声蒙版锁定即可保留原音频）。
+每块处理当前时间窗口内的全部帧。视频、引导帧和同步参考视频都沿用整张画面的坐标，同一个细节在相邻两块中的位置保持一致。各块共享音频并对预测取平均。要保留原声，可把音频噪声蒙版设为 0。
+
+H3 每个补丁覆盖 2 × 2 个潜空间单元。节点会保留边缘不完整的补丁，并按实际重叠宽度用互补的余弦曲线融合每一步预测。某块出现 NaN 或无穷值时，优先使用相邻块的有效预测。没有有效预测的位置保留该步输入，控制台会给出警告。
 
 ## 搭配上下文窗口
 推荐接法为 **MiniMax H3 上下文窗口 → MiniMax H3 分块精修 → BasicGuider**。前两个模型节点互换顺序也可以。ComfyUI 先选时间窗口，Arbor 再把窗口中的画面分块。「引导蒙版」接整段视频的蒙版即可，开启顺序步数时也一样。窗口重叠按帧计算，空间块重叠按像素计算。联合采样时，每个窗口的每个空间块都要单独计算一次。
 
-## 实测（124 帧、9 个引导帧、两步）
-| 尺寸 | 不分块 | 分块 | 对原片 PSNR |
-|---|---|---|---|
-| 1088 × 1920 | 99 s · 激活 6.4 GB | 2 × 2：77 s · 2.4 GB | 31.07 → 31.08 dB |
-| 1440 × 2560 | 251 s | 2 × 2：152 s | 32.06 → 32.28 dB |
+## 如何选择重叠宽度
+2K 二采可先用 2 × 2 分块、重叠 128 像素。重叠越宽，相邻块看到的共同画面越多，耗时也会增加。
 
-重叠区没有接缝。2K 时 2 × 2 的每块约等于 H3 原生尺寸，所以比整张大画布更贴原片。
+近景人脸变形时，从参考视频和起始潜空间取同一段 39 帧，显存紧张时可用 22 帧。固定种子、提示词和采样调度，不接引导蒙版，对比 2 × 2 和 1 × 1。若只有分块时五官错位，优先让整张脸落在同一块内。竖屏居中特写可试横向 1 块、纵向 2 块，避开左右分块穿过鼻梁的接缝，同时检查上下接缝的位置。若仍跨块，再对比重叠 160 或 192 像素。
 
 ## 自动分块
+横纵均设为 0 时，若只接一路同步参考视频，节点会根据视频、参考、提示词及音频的 token 数量尝试减少分块。短片可能整帧采样。此优化适用于至少 15 GiB 显存的 CUDA 显卡，需要开启动态显存、使用原生 Model Sparse Attention，并有 H3 预建布局。接入引导帧或引导蒙版时使用常规网格。若较大的分块显存不足，节点会自动退回常规网格重试。
+
+下表为重叠 128 像素时的常规网格。
+
 | 视频 | 自动网格 |
 |---|---|
 | 768 × 1344 及以下 | 1 块（关闭） |
@@ -140,16 +139,9 @@ With core **Model Sparse Attention**, leave `sink_conditioning` on. It keeps the
 - 配合 **MiniMax H3 逐帧引导** 锚定原片的帧；引导会裁到每一块。
 
 ## 参考图和参考视频
-**MiniMax H3 参考转视频** 接入的参考图和参考视频有自己的画布，会完整地送进每一块。参考视频如果和要精修的视频是同一画面（时长相同、宽高比相差 3% 以内），则改为裁到每一块：IC 精修（Regenerate-2K-IC）和视频编辑就是这样把草稿作为 `<Video 1>` 传入的。这样每块只拿到草稿对应的部分，不是整张。2K、124 帧、2 × 2 分块的 IC 精修实测：耗时从 945 秒降到 565 秒，清晰度相当（10.74 对 10.83），而且更贴近草稿。形状或时长不同的动作、运镜、画风参考视频仍完整送进每一块，每块都要多算一整段视频的 token，太慢时请缩小或剪短。
+将原片接入 **MiniMax H3 参考转视频**。参考视频与目标时长一致、宽高比相差小于 3% 时，各块会使用对应的参考裁片和提示词中的画面 token。文字保留原来的位置，搭配上下文窗口时也一样。其他参考图和参考视频会完整送进每一块。
 
-跟着这段参考视频一起裁到每一块的还有两样：
-
-- **文本里对它的描述。** 文本编码器也会看参考视频（每秒两帧），它的画面 token 和提示词排在一起：5 秒的草稿约 6000 个，而一块总共 59000 个 token，视频越长越多，并且每一块都要带上同样的一份。现在每块只保留自己那部分画面对应的 token，2 × 2 分块时文本约剩一半。提示词本身完整保留。
-- **它的位置。** 草稿的网格比成片粗，裁切时要取整到完整的补丁，所以每块拿到的那片参考最多比这一块大出 5%。现在按它真实所在的位置给位置编码；否则 H3 会把它当成正好等于这一块，有一点错位。
-
-同一个 2K 精修（三步）：采样从 423 秒降到 355 秒，清晰度不变，与草稿（27.7 对 27.5 dB）和不分块结果的贴合度不变，没有接缝。
-
-配合核心节点 **Model Sparse Attention** 时，`sink_conditioning` 请保持开启。它让每个 token 都精确地看到文本和参考，这也是精修时注意力的主要开销。测试过让参考视频和画面一样走稀疏注意力：同一测试里快一成，但结果离草稿远了 1 dB。
+若块内出现白色文字，先对照一采的同一帧。二采只接视频时，可保留一采设置，单独把二采提示词缩短为针对 `<Video 1>` 的精修指令，去掉未接入的图片引用。配合 **Model Sparse Attention** 时，各块和各时间窗口分别保留注意力统计值。另做一次短片对照，单独旁路稀疏注意力，检查它对画面的影响。
 """))
 
 node("Arbor_H3AddGuideFrames", en=dict(
