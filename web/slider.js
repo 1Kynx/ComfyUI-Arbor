@@ -15,7 +15,7 @@
  */
 
 import { app } from "../../scripts/app.js";
-import { injectStyle, el, viewURL, isolatePointer, markChanged, chain, showMenu, ICONS, t, onLocaleChange } from "./arbor_common.js";
+import { injectStyle, el, viewURL, isolatePointer, markChanged, chain, showMenu, closeMenu, ICONS, t, onLocaleChange } from "./arbor_common.js";
 
 const NODE = "Arbor_ImageSlider";
 const TIMED = new Set(["video", "audio"]);
@@ -39,22 +39,18 @@ class Layer {
     this.video.preload = "auto";
     this.video.muted = true;
     this.screen = el("canvas");
-    this.onFrame = null;  // also told about every new frame (A shows B's frames when they share a clip)
-    // paint each frame as the decoder hands it over; drawImage still returns the previous frame for a
-    // moment after 'seeked', so a seek or load also repaints a few times while that settles
-    if (this.video.requestVideoFrameCallback) {
-      const frame = () => {
-        this.paint(true);
-        this.onFrame?.();
-        this.video.requestVideoFrameCallback(frame);
-      };
-      this.video.requestVideoFrameCallback(frame);
-    }
+    this.onFrame = () => {
+      if (this.media !== this.video) return;
+      this.paint(true);
+      this.frameId = this.video.requestVideoFrameCallback(this.onFrame);
+    };
     for (const ev of ["loadeddata", "seeked"]) this.video.addEventListener(ev, () => this.settle());
     this.audio = el("audio");
     this.audio.preload = "auto";
     this.wave = el("canvas", "arb-cmp-wave");
-    for (const m of [this.video, this.audio]) m.addEventListener("loadedmetadata", onMeta);
+    for (const m of [this.video, this.audio]) m.addEventListener("loadedmetadata", () => {
+      if (m === this.media) onMeta(this);
+    });
     stage.append(this.img, this.screen, this.wave);
     this.slide = null;
   }
@@ -63,25 +59,57 @@ class Layer {
   // a twin (A on the same clip as B) has no player of its own: it shows B's frames
   get media() { return this.twin ? null : this.kind === "video" ? this.video : this.kind === "audio" ? this.audio : null; }
   get elm() { return this.kind === "video" ? this.screen : this.kind === "audio" ? this.wave : this.img; }
-  get dur() { return this.slide?.dur || this.media?.duration || 0; }
+  get dur() { return this.slide?.dur || this.twin?.dur || this.media?.duration || 0; }
 
-  show(slide) {
+  // Keep the seek just inside the stream. Subtracting a fixed 40 ms
+  // leaves a 30 or 60 fps clip on an earlier frame.
+  at(time) {
+    return this.dur ? Math.min(time, Math.max(0, this.dur - 0.001)) : time;
+  }
+
+  show(slide, twin = null) {
+    if (this.slide === slide && this.twin === twin) return;
     const before = this.media;
     this.slide = slide || null;
-    if (before && before !== this.media) before.pause();
+    this.twin = twin;
+    if (before && before !== this.media) {
+      before.pause();
+      before.removeAttribute("src");
+      delete before.dataset.src;
+      before.load(); // release decoder and cancel pending network reads
+    }
+    if (this.kind !== "image" && this.img.dataset.src) {
+      this.img.removeAttribute("src");
+      delete this.img.dataset.src;
+    }
+    if (this.media !== this.video) {
+      clearTimeout(this.settling);
+      if (this.frameId != null) this.video.cancelVideoFrameCallback(this.frameId);
+      this.frameId = null;
+      if (this.screen.width) this.screen.width = 0;
+    }
+    if (this.kind !== "audio") {
+      if (this.wave.width) this.wave.width = 0;
+      this.waveform = null;
+    }
     this.img.style.display = this.kind === "image" ? "" : "none";
-    this.screen.style.display = this.kind === "video" ? "" : "none";
+    this.screen.style.display = this.media === this.video ? "" : "none";
     this.wave.style.display = this.kind === "audio" ? "" : "none";
-    if (!slide) return;
+    if (!slide || twin) return;
     const target = slide.kind === "image" ? this.img : this.media;
     const url = viewURL(slide);
     if (target.dataset.src !== url) {
       target.dataset.src = url;
       target.src = url;
       this.tries = 0;
+      this.nudge = 0;
       if (target === this.video) {
+        clearTimeout(this.settling);
         this.screen.width = 0;  // no frame of the previous clip
         this.painted = -1;
+        if (this.frameId == null && this.video.requestVideoFrameCallback) {
+          this.frameId = this.video.requestVideoFrameCallback(this.onFrame);
+        }
       }
     }
   }
@@ -89,11 +117,11 @@ class Layer {
   /* draw the player's current frame; without force, only when a new frame is due (the display
      refreshes faster than a clip's frame rate) */
   paint(force = false) {
-    const src = this.twin || this, v = src.video, c = this.screen;
+    const v = this.video, c = this.screen;
     // mid-seek the decoder still holds the old frame: the seek's own repaints come after it
-    if (this.kind !== "video" || v.readyState < 2 || !v.videoWidth || v.seeking) return;
+    if (this.media !== v || v.readyState < 2 || !v.videoWidth || v.seeking) return;
     // currentTime runs smoothly between frames, so compare frame numbers
-    const frame = Math.floor(v.currentTime * (src.slide?.fps || 30) + 1e-3);
+    const frame = Math.floor(v.currentTime * (this.slide?.fps || 30) + 1e-3);
     if (c.width !== v.videoWidth || c.height !== v.videoHeight) {
       c.width = v.videoWidth;
       c.height = v.videoHeight;
@@ -104,14 +132,15 @@ class Layer {
     this.painted = frame;
   }
 
-  /* after a seek or load: repaint a few times over ~0.4 s until the decoder has handed over the new frame */
+  // Some hardware decoders still show the previous frame at 'seeked'.
   settle() {
     clearTimeout(this.settling);
+    if (this.media !== this.video) return;
     let n = 0;
     const again = () => {
+      if (!this.video.paused && this.frameId != null) return;
       this.paint(true);
-      this.onFrame?.();
-      if (++n < 5) this.settling = setTimeout(again, 100);
+      if (this.video.paused && ++n < (this.frameId != null ? 2 : 5)) this.settling = setTimeout(again, 100);
     };
     again();
   }
@@ -137,6 +166,8 @@ class SliderView {
     this.node = node;
     this.all = [];      // every slide the node sent
     this.slides = [];   // the ones of the chosen group
+    this.prefetch = new Map();
+    this.ticks = [];
     this.index = 0;     // flip: shown slide; wipe: B
     this.a = 0;         // wipe: A
     this.readProps();
@@ -179,39 +210,55 @@ class SliderView {
     bar.append(this.seg, this.chipG, this.chipA, this.info, el("span", "arb-sp"), this.scaleBtn, this.openBtn);
 
     const stage = (this.stage = el("div", "arb-cmp-stage"));
-    const meta = () => { this.sync(true); this.layout(); };
+    const meta = (layer) => { this.sync(false, layer); this.layout(); this.transport(); };
     this.B = new Layer(stage, meta);
     this.A = new Layer(stage, meta);
-    this.B.onFrame = () => this.A.twin && this.A.paint(true);  // A on B's clip shows B's frames
     this.divEl = el("div", "arb-cmp-div");
     this.tagA = el("div", "arb-cmp-tag");
     this.tagB = el("div", "arb-cmp-tag");
     this.empty = el("div", "arb-empty");
     stage.append(this.divEl, this.tagA, this.tagB, this.empty);
+    const overTop = (e, rect) => e.clientY - rect.top < rect.height / 2;
     stage.addEventListener("pointermove", (e) => {
-      if (this.mode !== "wipe") return;
-      const r = stage.getBoundingClientRect();
-      if (this.stacked()) {
-        const top = e.clientY - r.top < r.height / 2;
-        if (top !== this.top) {
-          this.top = top;
+      if (this.mode !== "wipe" || !this.slides.length) return;
+      this.pointer = e;
+      if (this.moveFrame) return;
+      this.moveFrame = requestAnimationFrame(() => {
+        this.moveFrame = 0;
+        if (this.mode !== "wipe" || !this.slides.length) return;
+        const r = stage.getBoundingClientRect();
+        if (!r.width || !r.height) return;
+        const before = this.audible();
+        if (this.stacked()) {
+          this.top = overTop(this.pointer, r);
+        } else {
+          this.div = Math.min(1, Math.max(0, (this.pointer.clientX - r.left) / r.width));
+          this.clip();
+        }
+        if (this.audible() !== before) {
           this.sync(false);
           this.tags();
         }
-        return;
-      }
-      this.div = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
-      this.layout();
-      this.sync(false);
+      });
     });
     stage.addEventListener("pointerdown", (e) => {
-      // click a waveform to seek
-      const r = stage.getBoundingClientRect();
-      const layer = this.mode === "wipe" && this.stacked() ? (e.clientY - r.top < r.height / 2 ? this.A : this.B)
-        : this.mode === "flip" ? this.B : null;
-      if (layer?.kind !== "audio" || !layer.box) return;
-      const f = (e.clientX - r.left - layer.box.x) / Math.max(1, layer.box.w);
-      this.seek(Math.min(1, Math.max(0, f)) * this.length());
+      // Touch can select a side without a preceding pointermove.
+      if (this.mode === "wipe" && !this.stacked()) return;
+      const before = this.audible();
+      if (this.stacked()) {
+        cancelAnimationFrame(this.moveFrame);
+        this.moveFrame = 0;
+        this.top = overTop(e, stage.getBoundingClientRect());
+      }
+      const layer = this.audible();
+      if (layer !== before) this.tags();
+      if (layer.kind !== "audio" || !layer.box) {
+        if (layer !== before) this.sync(false);
+        return;
+      }
+      const wave = layer.wave.getBoundingClientRect();
+      const f = (e.clientX - wave.left) / Math.max(1, wave.width);
+      this.seek(Math.min(1, Math.max(0, f)) * layer.dur);
     });
     stage.addEventListener("dblclick", () => this.openBtn.click());
 
@@ -232,6 +279,7 @@ class SliderView {
     this.muteBtn.addEventListener("click", () => {
       this.muted = !this.muted;
       this.sync(false);
+      this.tags();
       this.transport();
     });
     tp.append(this.playBtn, this.trail, this.timeEl, this.loopBtn, this.muteBtn);
@@ -240,19 +288,23 @@ class SliderView {
       this.seek(Math.min(1, Math.max(0, (e.clientX - r.left) / Math.max(1, r.width))) * this.length());
     };
     this.trail.addEventListener("pointerdown", (e) => {
+      this.flushDrag();
       this.trail.setPointerCapture(e.pointerId);
       this.trail.classList.add("drag");
       seekAt(e);
     });
     this.trail.addEventListener("pointermove", (e) => {
-      if (this.trail.classList.contains("drag")) seekAt(e);
+      if (this.trail.classList.contains("drag")) this.drag(() => seekAt(e));
     });
     const endSeek = (e) => {
+      if (!this.trail.classList.contains("drag")) return;
+      this.flushDrag();
       this.trail.classList.remove("drag");
       try { this.trail.releasePointerCapture(e.pointerId); } catch {}
     };
     this.trail.addEventListener("pointerup", endSeek);
     this.trail.addEventListener("pointercancel", endSeek);
+    this.trail.addEventListener("lostpointercapture", endSeek);
 
     // slide scrubber
     const scrub = (this.scrub = el("div", "arb-scrub"));
@@ -270,6 +322,7 @@ class SliderView {
     };
     scrub.addEventListener("pointerdown", (e) => {
       if (!this.slides.length) return;
+      this.flushDrag(); // a queued hover must not become the first movement of this drag
       scrub.setPointerCapture(e.pointerId);
       scrub.classList.add("drag");
       this.go(at(e));
@@ -277,16 +330,21 @@ class SliderView {
     });
     scrub.addEventListener("pointermove", (e) => {
       if (!this.slides.length) return;
-      const i = at(e);
-      if (scrub.classList.contains("drag")) this.go(i);
-      this.showTip(i);
+      this.drag(() => {
+        const i = at(e);
+        if (scrub.classList.contains("drag") && i !== this.index) this.go(i);
+        else this.showTip(i);
+      });
     });
     const end = (e) => {
+      if (!scrub.classList.contains("drag")) return;
+      this.flushDrag();
       scrub.classList.remove("drag");
       try { scrub.releasePointerCapture(e.pointerId); } catch {}
     };
     scrub.addEventListener("pointerup", end);
     scrub.addEventListener("pointercancel", end);
+    scrub.addEventListener("lostpointercapture", end);
 
     root.addEventListener("keydown", (e) => {
       if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
@@ -303,8 +361,22 @@ class SliderView {
     root.append(bar, stage, tp, scrub);
     for (const part of [stage, tp, scrub, bar]) isolatePointer(part);
 
-    new ResizeObserver(() => this.layout()).observe(stage);
+    this.resize = new ResizeObserver(() => this.layout());
+    this.resize.observe(stage);
     this.render();
+  }
+
+  // Only the last pointer sample before a repaint needs a seek or slide change.
+  drag(fn) {
+    this.pendingDrag = fn;
+    if (!this.dragFrame) this.dragFrame = requestAnimationFrame(() => this.flushDrag());
+  }
+
+  flushDrag() {
+    cancelAnimationFrame(this.dragFrame);
+    this.dragFrame = 0;
+    this.pendingDrag?.();
+    this.pendingDrag = null;
   }
 
   // the node's saved settings; a loaded workflow sets them after the node (and this view) is created
@@ -317,10 +389,26 @@ class SliderView {
   }
 
   destroy() {
+    this.resize.disconnect();
+    this.reset();
+    this.A.show(null);
+    this.B.show(null);
+    this.all = this.slides = [];
+  }
+
+  reset() {
+    closeMenu(this.root);
     clearInterval(this.timer);
+    clearTimeout(this.dog);
+    for (const id of [this.raf, this.dragFrame, this.moveFrame, this.prefetchFrame]) cancelAnimationFrame(id);
+    this.moveFrame = this.dragFrame = this.prefetchFrame = 0;
+    this.pendingDrag = this.pointer = null;
     this.playing = false;
     this.A.stop();
     this.B.stop();
+    this.time = 0;
+    for (const img of this.prefetch.values()) img.removeAttribute("src");
+    this.prefetch.clear();
   }
 
   setMode(m) {
@@ -361,12 +449,35 @@ class SliderView {
     this.index = Math.min(this.index, Math.max(0, n - 1));
     this.a = Math.min(this.a, Math.max(0, n - 1));
     if (this.mode === "wipe" && n > 1 && this.index === this.a) this.index = (this.a + 1) % n;
-    for (const s of this.slides) if (s.kind === "image" || !s.kind) new Image().src = viewURL(s); // smooth scrubbing
-    this.pause();
-    this.time = 0;
+    this.reset();
     this.render();
   }
 
+  // Keep only the adjacent pictures warm. A 64-slide group may contain full-resolution 4K PNGs.
+  preload() {
+    if (this.prefetchFrame) return;
+    this.prefetchFrame = requestAnimationFrame(() => {
+      this.prefetchFrame = 0;
+      const urls = new Set();
+      for (const i of [this.index - 1, this.index + 1]) {
+        const s = this.slides[i];
+        if (s?.kind === "image" && s !== this.A.slide) urls.add(viewURL(s));
+      }
+      for (const [url, img] of this.prefetch) {
+        if (urls.has(url)) continue;
+        img.removeAttribute("src");
+        this.prefetch.delete(url);
+      }
+      for (const url of urls) {
+        if (this.prefetch.has(url)) continue;
+        const img = new Image();
+        img.fetchPriority = "low";
+        img.decoding = "async";
+        img.src = url;
+        this.prefetch.set(url, img);
+      }
+    });
+  }
   go(i) {
     const n = this.slides.length;
     if (!n) return;
@@ -407,11 +518,8 @@ class SliderView {
     const s = this.slides[i];
     if (!s) return;
     const n = this.slides.length;
-    const r = this.rail.getBoundingClientRect();
-    const pr = this.scrub.getBoundingClientRect();
-    const x = r.left - pr.left + (n > 1 ? (i / (n - 1)) * r.width : r.width / 2);
     this.tip.textContent = `${i + 1}. ${KIND_MARK[s.kind] || ""}${s.label}`;
-    this.tip.style.left = `${x}px`;
+    this.tip.style.left = `calc(8px + (100% - 16px) * ${n > 1 ? i / (n - 1) : 0.5})`;
   }
 
   /* ---------------------------------------------------------- the clock */
@@ -457,20 +565,24 @@ class SliderView {
     this.sync(true);
     clearInterval(this.timer);
     this.timer = setInterval(() => this.tick(), 40);
-    const frame = () => {  // the canvases follow the players at the display's rate
-      if (!this.playing) return;
-      this.A.paint();
-      this.B.paint();
+    // Older browsers lack decoder callbacks. Never run both drawing loops.
+    if (!this.B.video.requestVideoFrameCallback) {
+      const frame = () => {
+        if (!this.playing) return;
+        this.A.paint();
+        this.B.paint();
+        this.raf = requestAnimationFrame(frame);
+      };
+      cancelAnimationFrame(this.raf);
       this.raf = requestAnimationFrame(frame);
-    };
-    cancelAnimationFrame(this.raf);
-    this.raf = requestAnimationFrame(frame);
+    }
     this.transport();
   }
 
   pause() {
     this.playing = false;
     clearInterval(this.timer);
+    cancelAnimationFrame(this.raf);
     this.A.stop();
     this.B.stop();
     this.sync(true);  // each player stops wherever its decoder was: put both on the clock's frame
@@ -511,25 +623,20 @@ class SliderView {
   }
 
   /* put every visible video / audio at the clock's time, playing or held */
-  sync(force) {
+  sync(force, loaded = null) {
     const loud = this.audible().twin || this.audible();
-    const master = this.playing && !force ? this.clock() : null;  // the clock itself is never retimed
+    const master = this.playing && !force && !loaded ? this.clock() : null;
     const rate = (m, r) => { if (m.playbackRate !== r) m.playbackRate = r; };
-    for (const layer of [this.A, this.B]) {
+    for (const layer of this.layers()) {
       const m = layer.media;
-      const shown = this.layers().includes(layer);
-      if (!m) continue;
-      if (!shown) {
-        m.pause();
-        continue;
-      }
+      if (!m || (loaded && loaded !== layer)) continue;
       const dur = layer.dur;
-      const at = dur ? Math.min(this.time, Math.max(0, dur - 0.04)) : this.time;
+      const at = layer.at(this.time);
       const drift = m.currentTime - at;
       if (layer === master) {
         rate(m, 1);
         layer.nudge = 0;
-      } else if (m.readyState >= 1 && (force || Math.abs(drift) > (this.playing ? 0.25 : 0.02))) {
+      } else if (m.readyState >= 1 && Math.abs(drift) > (force || loaded ? 0.0001 : this.playing ? 0.25 : 0.02)) {
         // held: on the clock's frame; playing: only when far off, since a seek stutters
         try { m.currentTime = at; } catch {}
         rate(m, 1);
@@ -541,27 +648,27 @@ class SliderView {
         else if (Math.abs(drift) < 0.008) layer.nudge = 0;
         rate(m, 1 - 0.05 * (layer.nudge || 0));
       }
-      m.muted = this.muted || layer !== loud;
-      const run = this.playing && (!dur || this.time < dur - 0.04);
+      const muted = this.muted || layer !== loud;
+      if (m.muted !== muted) m.muted = muted;
+      const run = this.playing && (!dur || this.time < dur - 0.001);
       if (run && m.paused) m.play().catch(() => {});
       else if (!run && !m.paused) m.pause();
     }
-    if (force) this.watch();
-    this.drawWaves();
+    if (force || loaded) this.watch();
   }
 
   // A player can stick (seen with hardware decode in Edge: it never loads, or stays on an old frame and
   // ignores seeks until its clip is picked again). Reload one that hasn't reached the clock, and look again.
   watch() {
     clearTimeout(this.dog);
+    if (this.playing || !this.timed().length) return;
     this.dog = setTimeout(() => {
       if (this.playing) return;
       let again = false;
       for (const layer of this.layers()) {
         const m = layer.media;
         if (!m || !m.getAttribute("src")) continue;
-        const dur = layer.dur;
-        const at = dur ? Math.min(this.time, Math.max(0, dur - 0.04)) : this.time;
+        const at = layer.at(this.time);
         if (m.readyState >= 2 && !m.seeking && Math.abs(m.currentTime - at) < 0.05) layer.tries = 0;
         else if ((layer.tries = (layer.tries || 0) + 1) <= 3) {
           m.load();  // its loadedmetadata seeks it again
@@ -595,7 +702,7 @@ class SliderView {
     const f = L ? Math.min(1, this.time / L) : 0;
     this.trail.querySelector(".arb-tp-fill").style.width = `${f * 100}%`;
     this.trail.querySelector(".arb-tp-knob").style.left = `${f * 100}%`;
-    if (!this.playing) this.drawWaves();
+    this.drawWaves();
   }
 
   drawWaves() {
@@ -608,25 +715,38 @@ class SliderView {
         c.width = Math.round(w * dpr);
         c.height = Math.round(h * dpr);
       }
+      const dur = layer.dur || 1;
+      const played = Math.min(1, this.time / dur) * w;
+      let wave = layer.waveform;
+      if (!wave || wave.slide !== layer.slide || wave.w !== w || wave.h !== h || wave.dpr !== dpr) {
+        const path = new Path2D();
+        const peaks = layer.slide.peaks?.length ? layer.slide.peaks : [0];
+        const bw = w / peaks.length;
+        for (let i = 0; i < peaks.length; i++) {
+          const a = Math.max(1, peaks[i] * (h / 2 - 6));
+          path.rect(i * bw, h / 2 - a, Math.max(1, bw - (bw > 3 ? 1 : 0)), a * 2);
+        }
+        layer.waveform = wave = { slide: layer.slide, w, h, dpr, path };
+      }
+      const css = getComputedStyle(this.root);
+      const rest = css.getPropertyValue("--arb-sub").trim() || "#8b8b95";
+      const accent = css.getPropertyValue("--arb-accent").trim() || "#5fbf9a";
+      const fg = css.getPropertyValue("--arb-fg").trim() || "#fff";
+      if (wave.played === played && wave.rest === rest && wave.accent === accent && wave.fg === fg) continue;
+      Object.assign(wave, { played, rest, accent, fg });
       const g = c.getContext("2d");
       g.setTransform(dpr, 0, 0, dpr, 0, 0);
       g.clearRect(0, 0, w, h);
-      const css = getComputedStyle(this.root);
-      const accent = css.getPropertyValue("--arb-accent").trim() || "#5fbf9a";
-      const rest = css.getPropertyValue("--arb-sub").trim() || "#8b8b95";
-      const peaks = layer.slide.peaks?.length ? layer.slide.peaks : [0];
-      const dur = layer.dur || 1;
-      const played = Math.min(1, this.time / dur) * w;
-      const n = peaks.length;
-      const bw = w / n;
-      const mid = h / 2;
-      for (let i = 0; i < n; i++) {
-        const x = i * bw;
-        const a = Math.max(1, peaks[i] * (mid - 6));
-        g.fillStyle = x < played ? accent : rest;
-        g.fillRect(x, mid - a, Math.max(1, bw - (bw > 3 ? 1 : 0)), a * 2);
-      }
-      g.fillStyle = css.getPropertyValue("--arb-fg").trim() || "#fff";
+      g.fillStyle = rest;
+      g.fill(wave.path);
+      g.save();
+      g.beginPath();
+      g.rect(0, 0, played, h);
+      g.clip();
+      g.fillStyle = accent;
+      g.fill(wave.path);
+      g.restore();
+      g.fillStyle = fg;
       g.fillRect(Math.min(w - 1.5, played), 0, 1.5, h);
     }
   }
@@ -682,14 +802,10 @@ class SliderView {
 
     const A = this.slides[this.a];
     this.B.show(cur);
-    this.A.twin = null;
-    this.A.show(wipe ? A : null);
-    // A and B on the same video: one player for both, so they can't drift a frame apart while playing
-    if (wipe && A.kind === "video" && cur.kind === "video" && viewURL(A) === viewURL(cur)) {
-      this.A.video.pause();
-      this.A.twin = this.B;
-      this.A.paint(true);
-    }
+    // Identical clips share both the decoder and the full-width canvas.
+    const same = wipe && A.kind === "video" && cur.kind === "video" && viewURL(A) === viewURL(cur);
+    this.A.show(wipe ? A : null, same ? this.B : null);
+    this.preload();
     if (wipe) {
       this.chipA.innerHTML = `<b>A</b><span></span>`;
       this.chipA.lastChild.textContent = `${KIND_MARK[A.kind] || ""}${A.label}`;
@@ -701,21 +817,31 @@ class SliderView {
     this.tags();
 
     // scrubber
-    this.rail.querySelectorAll(".arb-scrub-tick").forEach((tk) => tk.remove());
     const pos = (i) => (n > 1 ? (i / (n - 1)) * 100 : 50);
-    if (n <= 48) {
-      for (let i = 0; i < n; i++) {
-        const tk = el("div", "arb-scrub-tick" + (i <= this.index ? " done" : "") + (wipe && i === this.a ? " pin" : ""));
+    const count = n <= 48 ? n : 0;
+    if (this.ticks.length !== count) {
+      for (const tick of this.ticks) tick.remove();
+      this.ticks = Array.from({ length: count }, (_, i) => {
+        const tk = el("div", "arb-scrub-tick");
         tk.style.left = `${pos(i)}%`;
         this.rail.appendChild(tk);
-      }
+        return tk;
+      });
     }
+    this.ticks.forEach((tk, i) => {
+      tk.classList.toggle("done", i <= this.index);
+      tk.classList.toggle("pin", wipe && i === this.a);
+    });
     this.fill.style.width = `${pos(this.index)}%`;
     this.knob.style.left = `calc(8px + (100% - 16px) * ${pos(this.index) / 100})`;
     this.showTip(this.index);
     this.layout();
-    this.sync(true);
-    this.transport();
+    if (this.playing && !this.timed().length) this.pause();
+    else {
+      this.sync(false);
+      this.watch();
+      this.transport();
+    }
   }
 
   /* place the slide(s) inside the stage */
@@ -761,20 +887,28 @@ class SliderView {
     const bb = box(this.B, 0, 0, W, H);
     this.A.place(ba);
     this.B.place(bb);
-    const dx = this.div * W;
-    const cut = Math.min(ba.w, Math.max(0, ba.x + ba.w - dx));
-    this.A.elm.style.clipPath = `inset(0 ${cut}px 0 0)`;
-    const cutB = Math.min(bb.w, Math.max(0, dx - bb.x));
-    this.B.elm.style.clipPath = `inset(0 0 0 ${cutB}px)`;
-    this.divEl.style.left = `${dx}px`;
+    this.stageWidth = W;
     this.tagA.style.left = "6px";
     this.tagA.style.right = "";
     this.tagB.style.right = "6px";
     this.tagB.style.left = "";
     this.tagA.style.top = this.tagB.style.top = "6px";
+    this.clip();
+  }
+
+  clip() {
+    const ba = this.A.box, bb = this.B.box;
+    if (!ba || !bb) return;
+    const dx = this.div * this.stageWidth;
+    if (!this.A.twin) {
+      const cut = Math.min(ba.w, Math.max(0, ba.x + ba.w - dx));
+      this.A.elm.style.clipPath = `inset(0 ${cut}px 0 0)`;
+      const cutB = Math.min(bb.w, Math.max(0, dx - bb.x));
+      this.B.elm.style.clipPath = `inset(0 0 0 ${cutB}px)`;
+    }
+    this.divEl.style.left = `${dx}px`;
     this.tagA.style.opacity = this.div > 0.15 ? 1 : 0;
     this.tagB.style.opacity = this.div < 0.85 ? 1 : 0;
-    this.tags();
   }
 }
 
@@ -833,7 +967,8 @@ app.registerExtension({
       const view = this.__arborSlider;
       if (!view) return;
       view.readProps();
-      view.render();
+      if (view.all.length) view.showGroup(view.group);
+      else view.render();
     });
 
     chain(nodeType.prototype, "onExecuted", function (output) {

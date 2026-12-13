@@ -1,5 +1,7 @@
 """Tree nodes: bridging to ComfyUI's native lists, building trees, reshaping them."""
 
+from itertools import repeat
+
 from . import tree as T
 from .common import IO, CAT_TREE, schema, connected, data_out, tree_in, tree_out, to_tree, unwrap
 from .preview import label_of
@@ -39,17 +41,15 @@ class XYLists(IO.ComfyNode):
         tx = to_tree(x)
         ty = to_tree(y) if connected(y) else None
         tz = to_tree(z) if connected(z) else None
-        xs = tx.flat()
-        ys = ty.flat() if ty is not None else None
-        zs = tz.flat() if tz is not None else None
-        if not xs:
+        if not tx:
             raise ValueError("XY Lists: x is empty")
-        if ys == [] or zs == []:
+        if (ty is not None and not ty) or (tz is not None and not tz):
             raise ValueError("XY Lists: y or z is connected but empty")
-        if zs is not None and ys is None:
+        if tz is not None and ty is None:
             raise ValueError("XY Lists: connect y before z")
 
-        if ys is None:  # one parameter: plain data, and the shape keeps x's own branches
+        if ty is None:  # one parameter: plain data, and the shape keeps x's own branches
+            xs = tx.flat()
             n = len(xs)
             return IO.NodeOutput(xs, [None] * n, [None] * n, tx, n)
 
@@ -64,22 +64,26 @@ class XYLists(IO.ComfyNode):
         shape = {}
         if unwrap(mode) == "zip":
             # inside each branch pair: item by item, the shorter list repeating its last item
-            pick = lambda vals, i: vals[min(i, len(vals) - 1)] if vals else None
             for path, (bx, by, bz) in pairs:
                 lengths = [len(b) for b in (bx, by, bz) if b is not None]
                 n = 0 if 0 in lengths else max(lengths)
-                for i in range(n):
-                    ox.append(pick(bx, i))
-                    oy.append(pick(by, i))
-                    oz.append(pick(bz, i))
+                start = len(ox)
+                if n:
+                    for dest, values in ((ox, bx), (oy, by), (oz, bz)):
+                        if values is None:
+                            dest.extend(repeat(None, n))
+                        else:
+                            dest.extend(values)
+                            if len(values) < n:
+                                dest.extend(repeat(values[-1], n - len(values)))
                 # the shape's items are the last variable's values, for column labels
-                shape[path] = [pick(bz if zs else by, i) for i in range(n)]
+                shape[path] = (oz if tz is not None else oy)[start:]
             return IO.NodeOutput(ox, oy, oz, T.DataTree(shape, names), len(ox))  # a tree keeps its branches' names
 
         total = sum(len(bx or []) * len(by or []) * len(bz or [None]) for _, (bx, by, bz) in pairs)
         if total > MAX_COMBOS:
             raise ValueError(f"XY Lists: {total} combinations (max {MAX_COMBOS})")
-        if not zs and len(pairs) > 1 and len(tx.branches) == 1:
+        if tz is None and len(pairs) > 1 and len(tx.branches) == 1:
             # one x list shared by every branch pair (y grafted or a tree): the pairs have the same rows, so
             # they sit side by side — row i is x_i against every branch's y values, in branch order
             bx = pairs[0][1][0] or []
@@ -107,11 +111,11 @@ class XYLists(IO.ComfyNode):
                         ox.append(xv)
                         oy.append(yv)
                         oz.append(zv)
-                    if zs:
-                        shape[base + (i, j)] = list(bz)
+                    if tz is not None:
+                        shape[base + (i, j)] = bz
                         rows[base + (i, j)] = f"{label_of(xv)} · {label_of(yv)}"
-                if not zs:
-                    shape[base + (i,)] = list(by or [])
+                if tz is None:
+                    shape[base + (i,)] = by
                     rows[base + (i,)] = xv
             if not single and path in names:
                 rows[path] = names[path]  # the group keeps its branch's name: rows read "Mei · 4"
@@ -223,9 +227,9 @@ class TreeBranch(IO.ComfyNode):
             picked = T.get_branch(t, index=unwrap(index))
         else:  # one or more paths / branch names, separated by commas
             by_name = {label_of(n): q for q, n in t.names.items() if q in t.branches}  # as a grid shows them
-            parts = [T.get_branch(t, by_name[k] if k in by_name else T.parse_path(k))
-                     for k in (s.strip() for s in p.split(",")) if k]
-            picked = T.DataTree({q: v for b in parts for q, v in b.branches.items()}, t.names)
+            paths = (by_name[k] if k in by_name else T.parse_path(k)
+                     for k in (s.strip() for s in p.split(",")) if k)
+            picked = T.get_branches(t, paths)
         return IO.NodeOutput(picked, picked.flat())
 
 

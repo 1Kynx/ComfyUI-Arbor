@@ -494,7 +494,10 @@ export function openModal(title, buildBody, onClose) {
   const close = hd.appendChild(el("button", "arb-btn"));
   close.textContent = t("done");
   const body = box.appendChild(el("div", "arb-modal-body"));
+  let closed = false;
   const done = () => {
+    if (closed) return;
+    closed = true;
     overlay.remove();
     window.removeEventListener("keydown", onKey, true);
     onClose?.();
@@ -514,9 +517,17 @@ export function openModal(title, buildBody, onClose) {
 }
 
 let openMenuEl = null;
-export function closeMenu() {
-  openMenuEl?.remove();
+let menuAnchor = null;
+function outsideMenu(e) {
+  if (!openMenuEl?.contains(e.target)) closeMenu();
+}
+
+export function closeMenu(owner) {
+  if (!openMenuEl || (owner && !owner.contains(menuAnchor))) return;
+  window.removeEventListener("pointerdown", outsideMenu, true);
+  openMenuEl.remove();
   openMenuEl = null;
+  menuAnchor = null;
 }
 
 /* Small floating menu; items: [{label, img?, on?, pick}] */
@@ -525,7 +536,7 @@ export function showMenu(anchor, items) {
   const m = el("div", "arb-menu");
   for (const it of items) {
     const row = el("div", it.on ? "on" : "");
-    if (it.img) row.appendChild(Object.assign(el("img"), { src: it.img }));
+    if (it.img) row.appendChild(Object.assign(el("img"), { loading: "lazy", decoding: "async", src: it.img }));
     row.appendChild(el("span", "", ""));
     row.lastChild.textContent = it.label;
     row.addEventListener("pointerdown", (e) => { e.stopPropagation(); closeMenu(); it.pick(); });
@@ -537,7 +548,8 @@ export function showMenu(anchor, items) {
   m.style.left = `${Math.max(8, Math.min(r.left, window.innerWidth - m.offsetWidth - 8))}px`;
   m.style.top = `${Math.max(8, top)}px`;
   openMenuEl = m;
-  setTimeout(() => window.addEventListener("pointerdown", closeMenu, { once: true }), 0);
+  menuAnchor = anchor;
+  window.addEventListener("pointerdown", outsideMenu, true);
 }
 
 export const ICONS = {

@@ -220,9 +220,8 @@ class PromptTemplate(IO.ComfyNode):
     def execute(cls, template, mode, vars=None) -> IO.NodeOutput:
         text = str(unwrap(template, ""))
         used = [v for v in TEMPLATE_VARS if f"{{{v}}}" in text]
-        given = {k: to_tree(v) for k, v in (vars or {}).items() if connected(v)}
-        lists = {k: [label_of(x) for x in given[k].flat()] for k in used if k in given}
-        filled = [k for k in used if lists.get(k)]
+        given = {k: to_tree(v) for k, v in (vars or {}).items() if k in used and connected(v)}
+        filled = [k for k in used if given.get(k)]
 
         def fill(values: dict) -> str:
             return _VAR_RE.sub(lambda m: values.get(m.group(1), m.group(0)), text)
@@ -241,9 +240,10 @@ class PromptTemplate(IO.ComfyNode):
                 out[path] = [fill({k: label_of(b[min(i, len(b) - 1)]) for k, b in zip(filled, branches)})
                              .replace("{name}", name) for i in range(n)]
             return both(T.DataTree(out, master.names))
-        total = math.prod(len(lists[k]) for k in filled)
+        total = math.prod(given[k].item_count for k in filled)
         if total > MAX_COMBOS:
             raise ValueError(f"Prompt Template: {total} combinations (max {MAX_COMBOS})")
+        lists = {k: [label_of(x) for _, row in given[k].items() for x in row] for k in filled}
         *outer, last = filled
         out, row_names = {}, {}
         for idx in itertools.product(*[range(len(lists[k])) for k in outer]):

@@ -30,6 +30,7 @@ const fmtInt = (n) => n.toLocaleString("en-US");
 
 let liveTypes = null;
 const views = new Set();
+let liveTimer = null;
 
 async function loadLiveTypes() {
   try {
@@ -59,7 +60,9 @@ function upstreamPrompt(panel) {
     const ct = n.comfyClass || n.type;
     if (!liveTypes.has(ct) || n.mode === 2 || n.mode === 4) return { blocked: n.title || ct };
     const inputs = {};
-    for (const w of n.widgets || []) {
+    // A connected Panel passes data through. Its saved editor text is unused.
+    const passthrough = ct === NODE && n.inputs?.some((i) => i.name === "data" && i.link != null);
+    for (const w of passthrough ? [] : n.widgets || []) {
       if (w.name?.startsWith("arbor_") || w.options?.serialize === false) continue;
       inputs[w.name] = w.value;
     }
@@ -85,7 +88,7 @@ function liveTick() {
 
 /* ------------------------------------------------------------ text model */
 
-const NUM_RE = /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
+const NUM_RE = /^[+-]?(\d+(?:\.\d*)?|\.\d+)([eE][+-]?\d+)?$/;
 
 /* type a typed line will become (mirror of nodes_panel.parse_value) */
 function lineType(line, numbers) {
@@ -100,11 +103,7 @@ function lineType(line, numbers) {
 const HEADING_RE = /^\s*#\s+\S/;
 
 /* per-line gutter info + counts (mirror of nodes_panel.parse_text) */
-function analyse(text, multiline, numbers) {
-  const lines = text.replace(/\r\n/g, "\n").split("\n");
-  if (multiline) {
-    return { lines: lines.map(() => null), branches: text ? 1 : 0, items: text ? 1 : 0 };
-  }
+function analyse(lines, numbers) {
   const out = [];
   let branch = -1, idx = 0, open = false, first = false, items = 0;
   for (const line of lines) {
@@ -170,7 +169,6 @@ class TextEditor {
     this.ta.addEventListener("scroll", () => { this.back.scrollTop = this.ta.scrollTop; });
     isolateKeys(this.ta);
     stopWheelWhenScrollable(this.ta);
-    this.load();
   }
 
   load() {
@@ -184,9 +182,16 @@ class TextEditor {
     this.root.classList.toggle("plain", multiline);
     this.ta.placeholder = t(multiline ? "phText" : "phLines");
     const text = this.ta.value;
-    const info = analyse(text, multiline, numbers);
+    // Text mode has no gutter, even for long, multi-line prompts.
+    if (multiline) {
+      this.info = { branches: text ? 1 : 0, items: text ? 1 : 0 };
+      this.back.replaceChildren();
+      return;
+    }
+    const lines = text.split("\n"); // textarea.value already normalizes CRLF
+    const info = analyse(lines, numbers);
     const frag = document.createDocumentFragment();
-    text.split("\n").forEach((line, k) => {
+    lines.forEach((line, k) => {
       const row = el("div", "arb-ed-line");
       row.textContent = line || "​";
       const g = info.lines[k];
@@ -198,16 +203,25 @@ class TextEditor {
     });
     this.back.replaceChildren(frag);
     this.back.scrollTop = this.ta.scrollTop;
-    this.info = info;
+    this.info = { branches: info.branches, items: info.items };
   }
 }
 
 /* ------------------------------------------------------------ viewer */
 
 function renderData(body, d, state, opts = {}) {
-  body.replaceChildren();
+  const fragment = document.createDocumentFragment();
   for (const br of d.branches) {
-    const wrap = el("div", "arb-br" + (state.closed.has(br.path) ? " closed" : ""));
+    const closed = d.kind === "tree" && state.closed.has(br.path);
+    const wrap = el("div", "arb-br" + (closed ? " closed" : ""));
+    // Keep collapsed branches lightweight and do not request their thumbnails.
+    const expand = () => {
+      const list = el("div", "arb-br-items");
+      br.items.forEach((it, j) => list.appendChild(renderRow(it, j, `${br.path}#${j}`, state, opts)));
+      if (br.items.length < br.n) list.appendChild(el("div", "arb-more")).textContent = t("moreItems", { n: br.n - br.items.length });
+      if (!br.n) list.appendChild(el("div", "arb-more")).textContent = t("emptyBranch");
+      wrap.appendChild(list);
+    };
     if (d.kind === "tree") {
       const hd = el("div", "arb-br-hd");
       hd.innerHTML = `<span class="arb-caret">▾</span><span class="arb-path"></span><span class="arb-name"></span><span class="arb-n"></span>`;
@@ -215,20 +229,21 @@ function renderData(body, d, state, opts = {}) {
       hd.children[2].textContent = br.name ?? "";
       hd.children[3].textContent = `N=${br.n}`;
       hd.addEventListener("click", () => {
-        wrap.classList.toggle("closed");
-        if (wrap.classList.contains("closed")) state.closed.add(br.path);
-        else state.closed.delete(br.path);
+        if (wrap.classList.toggle("closed")) {
+          state.closed.add(br.path);
+          wrap.lastChild.remove();
+        } else {
+          state.closed.delete(br.path);
+          expand();
+        }
       });
       wrap.appendChild(hd);
     }
-    const list = el("div", "arb-br-items");
-    br.items.forEach((it, j) => list.appendChild(renderRow(it, j, `${br.path}#${j}`, state, opts)));
-    if (br.items.length < br.n) list.appendChild(el("div", "arb-more")).textContent = t("moreItems", { n: br.n - br.items.length });
-    if (!br.n) list.appendChild(el("div", "arb-more")).textContent = t("emptyBranch");
-    wrap.appendChild(list);
-    body.appendChild(wrap);
+    if (!closed) expand();
+    fragment.appendChild(wrap);
   }
-  if (d.stats.truncated) body.appendChild(el("div", "arb-more")).textContent = t("truncated");
+  if (d.stats.truncated) fragment.appendChild(el("div", "arb-more")).textContent = t("truncated");
+  body.replaceChildren(fragment);
 }
 
 function renderRow(it, j, key, state, opts) {
@@ -237,6 +252,8 @@ function renderRow(it, j, key, state, opts) {
   const v = el("div", `arb-val t-${it.t}`);
   if (it.img) {
     const img = el("img", "arb-thumb");
+    img.loading = "lazy";
+    img.decoding = "async";
     img.src = viewURL(it.img);
     img.title = it.v;
     img.addEventListener("click", () => window.open(viewURL(it.img), "_blank"));
@@ -244,7 +261,8 @@ function renderRow(it, j, key, state, opts) {
     v.appendChild(el("span", "", "")).textContent = it.v;
   } else {
     const text = it.t === "str" && it.v === "" ? '""' : it.v;
-    const lines = text.split("\n").length;
+    let lines = 1;
+    for (let i = text.indexOf("\n"); i >= 0; i = text.indexOf("\n", i + 1)) lines++;
     const long = !opts.unfold && (text.length > FOLD_CHARS || lines > FOLD_LINES);
     const body = v.appendChild(el("div", "arb-txt"));
     body.textContent = text;
@@ -289,7 +307,9 @@ class PanelView {
     this.blockedBy = null;   // upstream node that prevents live preview
     this.liveError = null;
     this.liveSig = null;
-    this.inflight = false;
+    this.request = null;
+    this.closeModal = null;
+    this.link = this.dataLink;
     this.build();
   }
 
@@ -297,8 +317,12 @@ class PanelView {
     return this.node.widgets?.find((w) => w.name === name);
   }
 
+  get dataLink() {
+    return this.node.inputs?.find((i) => i.name === "data")?.link ?? null;
+  }
+
   get connected() {
-    return this.node.inputs?.find((i) => i.name === "data")?.link != null;
+    return this.dataLink != null;
   }
 
   get opts() {
@@ -373,50 +397,79 @@ class PanelView {
   /* pull widget state into the DOM (after create / load) */
   sync() {
     for (const n of ["text", "parse_numbers", "multiline"]) hideWidget(this.w(n));
-    this.editor.load();
+    if (this.link !== this.dataLink) this.reset();
     this.update();
   }
 
+  cancelLive() {
+    this.request?.abort();
+    this.request = null;
+    this.liveSig = null;
+  }
+
+  reset() {
+    this.cancelLive();
+    this.link = this.dataLink;
+    this.data = null;
+    this.live = false;
+    this.liveError = this.blockedBy = null;
+    this.state.closed.clear();
+    this.state.open.clear();
+    this.closeModal?.();
+    this.body.replaceChildren();
+    this.editor.back.replaceChildren();
+  }
+
   setData(data, live = false) {
-    const first = !this.data;
+    if (this.data?.kind !== data.kind) {
+      this.state.closed.clear();
+      this.state.open.clear();
+      if (data.kind === "tree" && data.branches.length > AUTO_COLLAPSE) {
+        data.branches.forEach((b) => this.state.closed.add(b.path));
+      }
+    }
     this.data = data;
     this.live = live;
     this.liveError = null;
-    if (first && data.kind === "tree" && data.branches.length > AUTO_COLLAPSE) {
-      data.branches.forEach((b) => this.state.closed.add(b.path));
-    }
     this.update();
   }
 
   liveTick() {
     if (!this.connected || !this.node.graph) {
-      this.liveSig = null;
+      this.cancelLive();
       return;
     }
     const r = upstreamPrompt(this.node);
     if (r.blocked) {
       if (this.blockedBy !== r.blocked || this.live) {
         this.blockedBy = r.blocked;
-        this.liveSig = null;
+        this.cancelLive();
         this.live = false;
+        this.liveError = null;
         if (this.data?.live) this.data = null; // a stale live result would mislead
         this.update();
       }
       return;
     }
-    const sig = JSON.stringify(r.prompt);
-    if (sig === this.liveSig || this.inflight) return;
+    const sig = JSON.stringify({ prompt: r.prompt, target: String(this.node.id) });
+    if (sig === this.liveSig) return;
+    if (this.request) {
+      // Do not queue more work while dragging. Discard the superseded result.
+      this.liveSig = null;
+      return;
+    }
     this.liveSig = sig;
     this.blockedBy = null;
-    this.inflight = true;
+    const request = this.request = new AbortController();
     api.fetchApi("/arbor/live", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ prompt: r.prompt, target: String(this.node.id) }),
+      body: sig,
+      signal: request.signal,
     })
       .then((res) => res.json())
       .then((res) => {
-        if (sig !== this.liveSig) return;
+        if (request !== this.request || sig !== this.liveSig || !this.connected) return;
         if (res.ok) {
           this.setData(res.payload, true);
         } else if (res.unsupported) {
@@ -429,8 +482,8 @@ class PanelView {
           this.update();
         }
       })
-      .catch(() => { this.liveSig = null; })
-      .finally(() => { this.inflight = false; });
+      .catch(() => { if (request === this.request) this.liveSig = null; })
+      .finally(() => { if (request === this.request) this.request = null; });
   }
 
   update() {
@@ -450,13 +503,13 @@ class PanelView {
     this.toggleBtn.style.display = viewing && this.data?.kind === "tree" && !this.liveError ? "" : "none";
     this.dot.style.display = viewing && this.live && !this.liveError ? "" : "none";
     if (viewing) this.render();
-    else this.editor.paint();
+    else this.editor.load();
     this.renderStats();
   }
 
   renderStats() {
     if (!this.connected) {
-      const c = this.editor.info || analyse(this.w("text")?.value ?? "", this.opts.multiline, this.opts.numbers);
+      const c = this.editor.info;
       this.stats.textContent = c.items ? `${tn("branch", c.branches)} · ${tn("item", c.items)}` : "";
       return;
     }
@@ -471,22 +524,19 @@ class PanelView {
   render() {
     const d = this.data;
     const body = this.body;
-    body.replaceChildren();
-    if (this.liveError) {
-      body.appendChild(el("div", "arb-err")).textContent = this.liveError;
-      return;
-    }
+    const message = (text, cls = "arb-empty") => {
+      const box = el("div", cls);
+      box.textContent = text;
+      body.replaceChildren(box);
+    };
+    if (this.liveError) return message(this.liveError, "arb-err");
     if (!d || d.source !== "input") {
-      body.appendChild(el("div", "arb-empty")).textContent = this.blockedBy
+      return message(this.blockedBy
         ? t("blocked", { name: this.blockedBy })
-        : t("runToInspect");
-      return;
+        : t("runToInspect"));
     }
     this.root.classList.toggle("flat", d.kind !== "tree");
-    if (!d.stats.items && !d.branches.length) {
-      body.appendChild(el("div", "arb-empty")).textContent = t("noData");
-      return;
-    }
+    if (!d.stats.items && !d.branches.length) return message(t("noData"));
     renderData(body, d, this.state);
   }
 
@@ -502,7 +552,7 @@ class PanelView {
   openLarge() {
     const title = this.node.title || "Panel";
     if (!this.connected) {
-      openModal(title, (body, extra) => {
+      this.closeModal = openModal(title, (body, extra) => {
         const big = new TextEditor({
           get: () => this.w("text")?.value ?? "",
           set: (t) => {
@@ -518,17 +568,18 @@ class PanelView {
         });
         big.root.classList.add("big");
         body.appendChild(big.root);
+        big.load();
         big.onChange();
         setTimeout(() => big.ta.focus(), 0);
-      }, () => { this.editor.load(); this.renderStats(); });
+      }, () => { this.closeModal = null; this.editor.load(); this.renderStats(); });
       return;
     }
     if (!this.data || this.data.source !== "input") return;
-    openModal(title, (body, extra) => {
+    this.closeModal = openModal(title, (body, extra) => {
       extra.textContent = statsText(this.data);
       const list = body.appendChild(el("div", "arb-pnl-body big"));
       renderData(list, this.data, this.state, { unfold: true });
-    }, () => this.render());
+    }, () => { this.closeModal = null; this.render(); });
   }
 }
 
@@ -544,7 +595,6 @@ app.registerExtension({
   async setup() {
     onLocaleChange(() => views.forEach((v) => { v.relabel(); v.update(); }));
     await loadLiveTypes();
-    setInterval(liveTick, LIVE_MS);
   },
   async beforeRegisterNodeDef(nodeType, nodeData) {
     if (nodeData?.name !== NODE) return;
@@ -554,6 +604,7 @@ app.registerExtension({
       const view = new PanelView(this);
       this.__arborPanel = view;
       views.add(view);
+      liveTimer ??= setInterval(liveTick, LIVE_MS);
       view.relabel();
       this.addDOMWidget("arbor_panel", "arbor-panel", view.root, {
         serialize: false,
@@ -567,6 +618,11 @@ app.registerExtension({
 
     chain(nodeType.prototype, "onRemoved", function () {
       views.delete(this.__arborPanel);
+      this.__arborPanel?.reset();
+      if (!views.size) {
+        clearInterval(liveTimer);
+        liveTimer = null;
+      }
     });
 
     chain(nodeType.prototype, "onConfigure", function () {
@@ -575,8 +631,8 @@ app.registerExtension({
 
     chain(nodeType.prototype, "onConnectionsChange", function () {
       const v = this.__arborPanel;
-      if (!v) return;
-      v.liveSig = null;
+      if (!v || v.link === v.dataLink) return;
+      v.reset();
       v.update();
     });
 
@@ -584,7 +640,11 @@ app.registerExtension({
       const data = output?.arbor_panel?.[0];
       const v = this.__arborPanel;
       // a run of a live-capable graph matches the live view, so it stays "live"
-      if (data && data.source === "input") v?.setData(data, v.liveSig != null && !v.blockedBy);
+      if (data?.source !== "input" || !v?.connected) return;
+      const live = v.liveSig != null && !v.blockedBy;
+      v.request?.abort();
+      v.request = null;
+      v.setData(data, live);
     });
   },
 });

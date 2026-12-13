@@ -91,10 +91,10 @@ def scan_folder(folder: str, pattern: str, subfolders: bool, sort: str, limit: i
     """{relative folder: [file paths]} in display order; empty folders are skipped."""
     pats = [p for p in re.split(r"[\s,;]+", pattern or "") if p] or ["*"]
     groups: dict[str, list[str]] = {}
-    pats = [p.lower() for p in pats]
+    matches = re.compile("|".join(fnmatch.translate(p.lower()) for p in pats)).match
     walker = os.walk(folder) if subfolders else [next(os.walk(folder), (folder, [], []))]
     for root, _, files in walker:
-        hits = [os.path.join(root, f) for f in files if any(fnmatch.fnmatch(f.lower(), p) for p in pats)]
+        hits = [os.path.join(root, f) for f in files if matches(f.lower())]
         if not hits:
             continue
         if sort == "modified":
@@ -128,9 +128,9 @@ def folder_label(rel: str) -> str:
 
 def load_image(path: str) -> torch.Tensor:
     with Image.open(path) as im:
-        im = ImageOps.exif_transpose(im)
-        im = im.convert("RGB")
-        arr = np.asarray(im, dtype=np.float32) / 255.0
+        ImageOps.exif_transpose(im, in_place=True)
+        arr = np.asarray(im if im.mode == "RGB" else im.convert("RGB"), dtype=np.float32)
+    arr /= 255.0
     return torch.from_numpy(arr)[None]
 
 
@@ -157,8 +157,12 @@ def load_audio(path: str) -> dict:
         if not chunks:
             raise ValueError(f"Load Folder: no audio in {os.path.basename(path)}")
         wav = torch.cat(chunks, dim=1)
-        if not wav.dtype.is_floating_point:
-            wav = wav.float() / (2 ** (8 * wav.element_size() - 1))
+        del chunks
+        if wav.dtype == torch.uint8:  # unsigned PCM silence is 128
+            wav = wav.float().sub_(128).div_(128)
+        elif not wav.dtype.is_floating_point:
+            scale = 2 ** (8 * wav.element_size() - 1)
+            wav = wav.float().div_(scale)
         return {"waveform": wav.float()[None], "sample_rate": stream.codec_context.sample_rate}
 
 
@@ -233,16 +237,19 @@ def _safe(name: str, limit: int = 80) -> str:
     return _BAD.sub("_", str(name))[:limit].strip(" .") or "_"
 
 
-def _unique(path: str, taken: set) -> str:
-    """path, or path_2, path_3… while a file of that name exists or is about to be written (taken, which this adds
-    to)."""
+def _unique(path: str, taken: dict[str, int]) -> str:
+    """Reserve an unused name and remember where to resume for a repeated label."""
     base, ext = os.path.splitext(path)
-    k, out = 2, path
-    while os.path.normcase(out) in taken or os.path.exists(out):
-        out = f"{base}_{k}{ext}"
+    key = os.path.normcase(path)
+    k = taken.get(key, 1)
+    while True:
+        out = path if k == 1 else f"{base}_{k}{ext}"
+        norm = os.path.normcase(out)
+        if norm not in taken and not os.path.exists(out):
+            taken[norm] = 2
+            taken[key] = k + 1
+            return out
         k += 1
-    taken.add(os.path.normcase(out))
-    return out
 
 
 def _metadata(hidden) -> dict:
@@ -268,19 +275,20 @@ def media_files(items: list) -> list[tuple[str, object]]:
         elif is_video(v):
             out.append(("mp4", v))
         elif is_audio(v):
-            out += [("flac", (w, int(v["sample_rate"]))) for w in v["waveform"].cpu()]
+            out.extend(("flac", clip) for clip in media.audio_clips(v))
         elif isinstance(v, str):
             out.append(("txt", v))
     return out
 
 
-def write_png(frame: torch.Tensor, path: str, meta: dict):
-    info = None
-    if meta:
-        info = PngInfo()
-        for k, v in meta.items():
-            info.add_text(k, json.dumps(v))
-    to_pil(frame).save(path, pnginfo=info, compress_level=4)
+def _png_info(meta: dict) -> PngInfo | None:
+    """Serialize workflow metadata once; the PNG writers only read these chunks."""
+    if not meta:
+        return None
+    info = PngInfo()
+    for k, v in meta.items():
+        info.add_text(k, json.dumps(v))
+    return info
 
 
 def write_mp4(video, path: str, meta: dict):
@@ -298,12 +306,13 @@ def write_txt(text: str, path: str, _meta: dict):
         f.write(text)
 
 
-WRITERS = {"png": write_png, "mp4": write_mp4, "flac": write_flac, "txt": write_txt}
+WRITERS = {"mp4": write_mp4, "flac": write_flac, "txt": write_txt}
 
 
 def _inside(path: str, root: str) -> bool:
     try:
-        return os.path.commonpath([os.path.realpath(path), os.path.realpath(root)]) == os.path.realpath(root)
+        root = os.path.realpath(root)
+        return os.path.commonpath([os.path.realpath(path), root]) == root
     except ValueError:  # another drive
         return False
 
@@ -398,7 +407,8 @@ class SaveByPath(IO.ComfyNode):
         flat = unwrap(layout) == "flat"
         meta = _metadata(cls.hidden)
 
-        saved, jobs, taken = {}, [], set()  # jobs: (kind of file, what goes in it, where)
+        saved, jobs, taken = {}, [], {}  # jobs: (kind of file, what goes in it, where)
+        folders = set()
         single = list(plan) == [(0,)] and not data.label((0,), label_of)  # a plain list, or one unnamed {0}
         for b, (path, files) in enumerate(plan.items()):
             tag = "-".join(map(str, path))
@@ -407,7 +417,7 @@ class SaveByPath(IO.ComfyNode):
                 tag = f"{tag} · {_safe(name, 60)}"
             row = []
             for j, (ext, payload) in enumerate(files):
-                label = T.match_item(name_tree, b, j) if name_tree else None
+                label = T.match_item(name_tree, b, j) if name_tree is not None else None
                 stem = _safe(label_of(label)) if label is not None else f"{j:03d}"
                 if single:  # a plain list: no branch folder / tag, the files go straight under the prefix
                     target = (os.path.join(folder, f"{filename}_{stem}.{ext}") if flat
@@ -416,12 +426,18 @@ class SaveByPath(IO.ComfyNode):
                     target = (os.path.join(folder, f"{filename}_{tag}_{stem}.{ext}") if flat
                               else os.path.join(folder, filename, tag, f"{stem}.{ext}"))
                 target = _unique(target, taken)
-                os.makedirs(os.path.dirname(target), exist_ok=True)
+                directory = os.path.dirname(target)
+                if directory not in folders:
+                    os.makedirs(directory, exist_ok=True)
+                    folders.add(directory)
                 jobs.append((ext, payload, target))
                 row.append(target)
             saved[path] = row
         # pictures several at a time: a 2K PNG takes half a second to pack, and most of a batch's time went there
-        in_threads(lambda ext, payload, target: write_png(payload, target, meta), [j for j in jobs if j[0] == "png"])
+        pictures = [(payload, target) for ext, payload, target in jobs if ext == "png"]
+        if pictures:
+            info = _png_info(meta)
+            in_threads(lambda frame, path: to_pil(frame).save(path, pnginfo=info, compress_level=4), pictures)
         previews = {"images": [], "audio": [], "video": []}
         for ext, payload, target in jobs:
             if ext != "png":

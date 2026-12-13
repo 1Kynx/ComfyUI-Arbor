@@ -115,3 +115,6 @@ def evaluate(tree: ast.Expression, names: dict):
         raise
     except Exception as e:
         raise ExprError(f"{type(e).__name__}: {e}") from None
+    finally:
+        # The recursive closure otherwise keeps names (possibly images or latents) alive until cyclic GC.
+        del ev

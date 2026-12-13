@@ -21,17 +21,17 @@ import inspect
 
 from .preview import panel_payload
 
-CORE_SAFE = {
+# Opt in explicitly so new media, sampling or lazy nodes cannot run in live previews.
+SAFE_TYPES = {
     "PrimitiveString", "PrimitiveStringMultiline", "PrimitiveInt", "PrimitiveFloat", "PrimitiveBoolean",
     "StringFormat", "StringConcatenate", "StringSubstring", "StringLength", "CaseConverter", "StringTrim",
     "StringReplace", "StringContains", "StringCompare", "RegexMatch", "RegexExtract", "RegexReplace",
     "ComfyMathExpression",
+    "Arbor_Panel", "Arbor_NumberSlider", "Arbor_NumberSequence", "Arbor_SplitText", "Arbor_PromptTemplate",
+    "Arbor_Expression", "Arbor_Random", "Arbor_Collect", "Arbor_XYLists", "Arbor_TreeToData",
+    "Arbor_ConstructTree", "Arbor_ReshapeTree", "Arbor_TreeBranch", "Arbor_Merge", "Arbor_TreeStatistics",
+    "Arbor_ListItem", "Arbor_Dispatch", "Arbor_Partition", "Arbor_Repeat", "Arbor_SortList", "Arbor_CrossReference",
 }
-# file I/O, heavy image or model work, or lazy evaluation the in-place evaluator doesn't model
-ARBOR_UNSAFE = {"Arbor_ImageSlider", "Arbor_ImageGrid", "Arbor_VideoGrid", "Arbor_SmartResize", "Arbor_BatchPick",
-                "Arbor_SplitGrid", "Arbor_LoadFolder", "Arbor_LoadMedia", "Arbor_SaveByPath", "Arbor_IndexSwitch",
-                "Arbor_H3AddGuideFrames", "Arbor_H3TiledRefine", "Arbor_H3StreamDecode", "Arbor_H3RegionRedraw",
-                "Arbor_H3RegionRun", "Arbor_H3RegionClips", "Arbor_H3RegionVideo"}
 MAX_NODES = 200
 
 
@@ -47,13 +47,8 @@ def _mappings():
 
 
 def safe_types() -> list[str]:
-    out = []
-    for name, cls in _mappings().items():
-        if name in ARBOR_UNSAFE:
-            continue
-        if (name.startswith("Arbor_") or name in CORE_SAFE) and hasattr(cls, "define_schema"):
-            out.append(name)
-    return sorted(out)
+    mappings = _mappings()
+    return sorted(name for name in SAFE_TYPES if hasattr(mappings.get(name), "define_schema"))
 
 
 def _is_link(v) -> bool:
@@ -97,7 +92,8 @@ class _Evaluator:
             raise ValueError("graph too large for live preview")
         self.prompt = prompt
         self.cache: dict[str, list[list]] = {}
-        self.types = set(safe_types())
+        self.mappings = _mappings()
+        self.schemas = {}
 
     def outputs(self, nid: str, stack=()) -> list[list]:
         """Every output slot of node ``nid`` as a list (ComfyUI list semantics)."""
@@ -109,10 +105,12 @@ class _Evaluator:
         if node is None:
             raise ValueError(f"node {nid} missing")
         ct = node.get("class_type")
-        if ct not in self.types:
+        cls = self.mappings.get(ct)
+        if ct not in SAFE_TYPES or not hasattr(cls, "define_schema"):
             raise Unsupported(ct)
-        cls = _mappings()[ct]
-        schema = cls.define_schema()
+        if ct not in self.schemas:
+            self.schemas[ct] = cls.define_schema()
+        schema = self.schemas[ct]
         ids = {i.id for i in schema.inputs}
 
         raw: dict[str, list] = {}

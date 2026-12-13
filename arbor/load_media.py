@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import stat
 import threading
 from collections import OrderedDict
 
@@ -75,8 +76,11 @@ class LoadMedia(IO.ComfyNode):
         for _, entries in parse_list(files):
             for e in entries:
                 p = resolve_path(e)
-                if os.path.isfile(p):
+                try:
                     st = os.stat(p)
+                except (OSError, ValueError):
+                    continue
+                if stat.S_ISREG(st.st_mode):
                     h.update(f"{p}|{st.st_mtime_ns}|{st.st_size}".encode())
         return h.hexdigest()
 
@@ -141,13 +145,24 @@ def allowed(request, path: str) -> bool:
     return is_local(request) or any(_inside(path, r) for r in _roots())
 
 
+def _short_files(paths: list[str]) -> list[str]:
+    """Keep selection order, resolving the shortest directory prefix once per folder."""
+    prefixes, out = {}, []
+    for path in paths:
+        folder, name = os.path.split(path)
+        if folder not in prefixes:
+            prefixes[folder] = short_path(path).removesuffix(name)
+        out.append(prefixes[folder] + name)
+    return out
+
+
 def tree_of(path: str) -> list[dict]:
     """Every media file under path, one group per folder (Load Folder's order and names)."""
     pattern = " ".join(KINDS.values())
     out = []
     for rel, files in scan_folder(path, pattern, True, "name", 0).items():
         name = folder_label(rel) if rel else os.path.basename(os.path.normpath(path))
-        out.append({"name": name, "files": [short_path(f) for f in files]})
+        out.append({"name": name, "files": _short_files(files)})
     return out
 
 
@@ -156,7 +171,7 @@ def thumbnail(path: str, size: int) -> bytes:
     import io
     from PIL import Image, ImageOps
     st = os.stat(path)
-    key = (path, st.st_mtime_ns, size)
+    key = (path, st.st_mtime_ns, st.st_size, size)
     with _THUMBS_LOCK:
         if key in _THUMBS:
             _THUMBS.move_to_end(key)
@@ -166,9 +181,10 @@ def thumbnail(path: str, size: int) -> bytes:
         with av.open(path) as c:
             img = next(c.decode(video=0)).to_image()
     else:
-        img = Image.open(path)
-        img.draft("RGB", (size, size))
-        img = ImageOps.exif_transpose(img).convert("RGB")  # upright, as Load Media loads it
+        with Image.open(path) as source:
+            source.draft("RGB", (size, size))
+            ImageOps.exif_transpose(source, in_place=True)
+            img = source if source.mode == "RGB" else source.convert("RGB")
     img.thumbnail((size, size))
     buf = io.BytesIO()
     img.save(buf, "WEBP", quality=80)
@@ -181,10 +197,12 @@ def thumbnail(path: str, size: int) -> bytes:
 
 
 def register_routes():
+    import asyncio
+
     from aiohttp import web
     from server import PromptServer
 
-    import asyncio
+    from . import dialogs
 
     routes = PromptServer.instance.routes
 
@@ -192,8 +210,6 @@ def register_routes():
     async def _pick(request):
         """Open the system dialog on this computer. mode: files | folder | tree (a folder, read as groups) |
         any (files, or the folder the dialog is in — Load Media's Add…)."""
-        from . import dialogs
-
         if not is_local(request):
             return web.json_response({"error": "remote"}, status=403)
         q = await request.json()
@@ -210,28 +226,33 @@ def register_routes():
             return web.json_response({"error": str(e)}, status=409)
         except Exception as e:  # pragma: no cover - a broken system dialog
             return web.json_response({"error": f"The system dialog failed: {e}"}, status=500)
-        # entries / groups written the short way (output/…, arbor:…, relative to input) where possible;
-        # dir = where the next dialog should start
+        # A multi-file selection can need as many filesystem checks as picking a folder.
+        return web.json_response(await asyncio.to_thread(selection, paths, kind, mode, this_folder))
+
+    def selection(paths, kind, mode, this_folder):
         files, folders = [], []
-        for p in paths:
-            folder = dialogs.folder_of(p, this_folder) or (p if os.path.isdir(p) else None)
-            if folder:
-                folders.append(folder)
-            elif kind != "folder" and os.path.isfile(p):
-                files.append(p)
         if kind == "folder":
             folders = paths
-        out = {"paths": paths, "entries": [short_path(p) for p in (files if kind != "folder" else paths)],
+            entries = [short_path(p) for p in paths]
+        else:
+            for p in paths:
+                folder = dialogs.folder_of(p, this_folder) or (p if os.path.isdir(p) else None)
+                if folder:
+                    folders.append(folder)
+                elif os.path.isfile(p):
+                    files.append(p)
+            entries = _short_files(files)
+        out = {"paths": paths, "entries": entries,
                "dir": folders[0] if folders else (os.path.dirname(files[0]) if files else "")}
-        if mode in ("tree", "any"):  # off the server's own thread: a folder of thousands of files takes a moment
-            out["groups"] = await asyncio.to_thread(lambda: [g for f in folders for g in tree_of(f)])
+        if mode in ("tree", "any"):
+            out["groups"] = [g for f in folders for g in tree_of(f)]
         if kind == "folder" and paths:  # for Save by Path: the folder relative to output, when it is inside
             out_dir = os.path.realpath(folder_paths.get_output_directory())
             real = os.path.realpath(paths[0])
             if _inside(real, out_dir):
                 rel = os.path.relpath(real, out_dir)
                 out["output_rel"] = "" if rel == "." else rel.replace(os.sep, "/")
-        return web.json_response(out)
+        return out
 
     @routes.get("/arbor/media/thumb")
     async def _thumb(request):

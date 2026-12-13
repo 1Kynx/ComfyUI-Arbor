@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import os
 import re
+from collections import deque
+from itertools import accumulate
 
 from PIL import Image, ImageDraw, ImageFont
+from torch import Tensor
 
 from .preview import is_image, label_of, to_pil
 from .tree import DataTree, format_path, to_tree
@@ -52,10 +55,10 @@ def _wrap(draw: ImageDraw.ImageDraw, text: str, font, width: int, max_lines: int
     def fits(t):
         return draw.textlength(t, font=font) <= width
 
-    tokens = _TOKENS.findall(text.replace("\n", " "))
+    tokens = deque(_TOKENS.findall(text.replace("\n", " ")))
     lines, cur = [], ""
     while tokens and len(lines) < max_lines:
-        tok = tokens.pop(0)
+        tok = tokens.popleft()
         if fits(cur + tok):
             cur += tok
         elif tok.isspace():  # break at the space
@@ -64,11 +67,11 @@ def _wrap(draw: ImageDraw.ImageDraw, text: str, font, width: int, max_lines: int
         elif cur.strip():  # the word moves to the next line
             lines.append(cur.rstrip())
             cur = ""
-            tokens.insert(0, tok)
+            tokens.appendleft(tok)
         else:  # a word wider than the line
             k = next((i for i in range(len(tok) - 1, 0, -1) if fits(tok[:i])), 1)
             lines.append(tok[:k])
-            tokens.insert(0, tok[k:])
+            tokens.appendleft(tok[k:])
             cur = ""
     cut = any(not t.isspace() for t in tokens)
     if cur.strip():
@@ -168,12 +171,12 @@ def center_crop_box(w: int, h: int, cw: int, ch: int) -> tuple[int, int, int, in
     return x, y, x + cw, y + ch
 
 
-def _frames(items) -> list[Image.Image | None]:
-    """Every frame of every item; non-images leave an empty cell."""
+def _frames(items) -> list[Tensor | None]:
+    """Keep only views for layout. Convert one full-size picture at a time when pasting."""
     out = []
     for v in items:
         if is_image(v):
-            out.extend(to_pil(v[i]).convert("RGB") for i in range(v.shape[0]))
+            out.extend(v[i] for i in range(v.shape[0]))
         else:
             out.append(None)
     return out
@@ -305,14 +308,15 @@ def layout_sheet(sizes: list[list[tuple[int, int] | None]], row_labels=None, col
 
     # row labels: horizontal while they fit in two lines, else standing up (label_dir auto)
     row_h = ch + cap_h
-    starts = [sum(blocks[:k]) for k in range(len(blocks))]
     span = lambda k: blocks[k] * row_h + (blocks[k] - 1) * gap
     left, vertical = 0, False
     if rl:
-        widest = max(int(probe.textlength(t, font=font)) for t in rl)
-        h_left = max(min(widest + gap * 2, int(cw * 0.9) + gap), font_size * 3)
-        lines = [_wrap(probe, t, font, h_left - gap * 2, 99) for t in rl]
-        vertical = label_dir == "vertical" or (label_dir == "auto" and any(len(l) > 2 for l in lines))
+        vertical = label_dir == "vertical"
+        if not vertical:
+            widest = max(int(probe.textlength(t, font=font)) for t in rl)
+            left = max(min(widest + gap * 2, int(cw * 0.9) + gap), font_size * 3)
+            if label_dir == "auto":
+                vertical = any(len(_wrap(probe, t, font, left - gap * 2, 3)) > 2 for t in rl)
         if vertical:
             need = 1
             for k, t in enumerate(rl[:len(blocks)]):
@@ -321,8 +325,6 @@ def layout_sheet(sizes: list[list[tuple[int, int] | None]], row_labels=None, col
                 else:
                     need = max(need, len(_wrap(probe, t, font, max(8, span(k) - 8), CAPTION_LINES)))
             left = need * line_h + gap * 2
-        else:
-            left = h_left
 
     col_lines = [_wrap(probe, col_labels[j] if j < len(col_labels) else "", font, cw - 8, 3)
                  for j in range(cols)] if col_labels else []
@@ -343,7 +345,7 @@ def layout_sheet(sizes: list[list[tuple[int, int] | None]], row_labels=None, col
             y += line_h
 
     if rl:
-        for k, start in enumerate(starts):
+        for k, start in enumerate(accumulate(blocks[:-1], initial=0)):
             text = rl[k] if k < len(rl) else ""
             if not text:
                 continue
@@ -382,14 +384,18 @@ def build_grid(tree: DataTree, row_labels=None, col_labels=None, fit="fit", cell
     caps = caption_rows(captions, [len(r) for _, r in branches])
     rows, blocks = wrap_rows([r for _, r in branches], columns)
     cap_rows = wrap_rows(caps, columns)[0] if caps else None
-    sheet = layout_sheet([[im.size if im else None for im in r] for r in rows], row_labels,
+    sizes = [[(frame.shape[1], frame.shape[0]) if frame is not None else None for frame in row] for row in rows]
+    sheet = layout_sheet(sizes, row_labels,
                          None if columns > 0 else col_labels, cell_size, gap, font_size, theme, path_labels,
                          [p for p, _ in branches], blocks=blocks, captions=cap_rows, caption_style=caption_style,
                          label_dir=label_dir)
     for i, frames in enumerate(rows):
-        for j, im in enumerate(frames):
-            if im is None:
+        for j, frame in enumerate(frames):
+            if frame is None:
                 continue
+            im = to_pil(frame)
+            if im.mode != "RGB":
+                im = im.convert("RGB")
             w, h, crop = fit_box(im.width, im.height, sheet.cw, sheet.ch, fit)
             if (w, h) != im.size:
                 im = im.resize((w, h), Image.LANCZOS)

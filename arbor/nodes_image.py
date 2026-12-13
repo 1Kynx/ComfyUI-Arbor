@@ -1,6 +1,7 @@
 """Image and video nodes: compare, grids, resize, pick. (Loading and saving live in nodes_files.py.)"""
 
 import math
+import re
 
 import numpy as np
 import torch
@@ -24,8 +25,8 @@ def is_tree_input(value) -> bool:
     return any(isinstance(v, T.DataTree) for v in values)
 
 
-def _slides(slot: str, value, labels: T.DataTree | None = None) -> list[tuple[str, object, str, str | None]]:
-    """(kind, value, label, group) for everything a socket value holds that can be compared: every
+def _slides(slot: str, value, labels: T.DataTree | None = None, limit: int = MAX_SLIDES):
+    """(kind, source, index, label, group) for the visible part of a socket: every
     frame of an image batch, every video, every clip of an audio batch — a batch, a list or a tree.
     Items of a named branch are labelled with its name, the rest with the slot name; with
     ``labels`` (matched branch by branch, item by item) an item's label follows the branch name.
@@ -35,43 +36,46 @@ def _slides(slot: str, value, labels: T.DataTree | None = None) -> list[tuple[st
     tree = to_tree(value)
     grouped = is_tree_input(value)
     found = []
+    total = {}
     for b, (p, items) in enumerate(tree.items()):
         branch = tree.label(p, label_of)
         top = tree.names.get(p[:1])
         group = (label_of(top) if top is not None else T.format_path(p[:1])) if grouped else None
         for j, v in enumerate(items):
-            own = T.match_item(labels, b, j) if labels else None
+            if is_image(v):
+                kind, count = "image", v.shape[0]
+            elif is_video(v):
+                kind, count = "video", 1
+            elif is_audio(v):
+                kind, count = "audio", media.audio_batch(v).shape[0]
+            else:
+                continue
+            own = T.match_item(labels, b, j) if labels is not None else None
             own = label_of(own) if own is not None else None
             lab = " · ".join(x for x in (branch, own) if x) or slot
-            if is_image(v):
-                found += [("image", v[i], lab, group) for i in range(v.shape[0])]
-            elif is_video(v):
-                found.append(("video", v, lab, group))
-            elif is_audio(v):
-                found += [("audio", clip, lab, group) for clip in media.audio_clips(v)]
-    total: dict[str, int] = {}
-    for _, _, lab, _ in found:
-        total[lab] = total.get(lab, 0) + 1
-    seen: dict[str, int] = {}
-    out = []
-    for kind, v, lab, group in found:
-        seen[lab] = seen.get(lab, 0) + 1
-        out.append((kind, v, lab if total[lab] == 1 else f"{lab} · {seen[lab]}/{total[lab]}", group))
-    return out
+            # Count the whole batch for labels such as 1/1440, but never unbind it.
+            if len(found) == limit and lab not in total:
+                continue
+            previous = total.get(lab, 0)
+            for i in range(min(count, limit - len(found))):
+                found.append((kind, v, i, lab, group, previous + i + 1))
+            total[lab] = previous + count
+    for kind, v, i, lab, group, number in found:
+        yield kind, v, i, lab if total[lab] == 1 else f"{lab} · {number}/{total[lab]}", group
 
 
-def _slide(kind: str, v, label: str, group: str | None) -> dict:
+def _slide(kind: str, v, index: int) -> dict:
     """The UI payload of one slide: a /view reference plus what the viewer needs to lay it out."""
     if kind == "image":
-        ref = save_temp(to_pil(v), "compare", fmt="png")
-        info = {"w": int(v.shape[1]), "h": int(v.shape[0])}
+        ref = save_temp(to_pil(v[index]), "compare", fmt="png")
+        info = {"w": int(v.shape[2]), "h": int(v.shape[1])}
     elif kind == "video":
         ref, info = media.video_ref(v, "compare"), media.video_info(v)
     else:
-        waveform, rate = v
+        waveform, rate = media.audio_batch(v)[index].detach().float().cpu(), int(v["sample_rate"])
         ref = media.audio_ref(waveform, rate, "compare")
         info = {"dur": waveform.shape[-1] / rate, "peaks": media.peaks(waveform)}
-    return {**info, **ref, "kind": kind, "label": label, "group": group}
+    return {**info, **ref, "kind": kind}
 
 
 class ImageSlider(IO.ComfyNode):
@@ -100,11 +104,23 @@ class ImageSlider(IO.ComfyNode):
     @classmethod
     def execute(cls, images: IO.Autogrow.Type = None, labels=None) -> IO.NodeOutput:
         label_tree = to_tree(labels) if connected(labels) else None
-        found = []
+        found, jobs = [], {}
         for name, value in (images or {}).items():
-            found += _slides(name, value, label_tree)[:MAX_SLIDES - len(found)]
-        pictures = iter(in_threads(_slide, [s for s in found if s[0] == "image"]))  # encoded several at a time
-        slides = [next(pictures) if s[0] == "image" else _slide(*s) for s in found]
+            if len(found) >= MAX_SLIDES:
+                break
+            for kind, v, i, label, group in _slides(name, value, label_tree, MAX_SLIDES - len(found)):
+                # The same reference can occur in many branches. Share its file only in this execution.
+                if kind == "image" and v.stride(0) == 0:
+                    i = 0
+                key = (id(v), i)
+                jobs[key] = (kind, v, i)
+                found.append((key, label, group))
+        pictures = {k: job for k, job in jobs.items() if job[0] == "image"}
+        refs = dict(zip(pictures, in_threads(_slide, list(pictures.values()))))
+        for key, job in jobs.items():
+            if key not in refs:
+                refs[key] = _slide(*job)
+        slides = [{**refs[key], "label": label, "group": group} for key, label, group in found]
         # groups of every input meet by name (or path): input 1's Mei and input 2's Mei are one group;
         # fewer than two groups is no grouping at all
         if len({s["group"] for s in slides if s["group"] is not None}) < 2:
@@ -190,7 +206,9 @@ class ImageGrid(IO.ComfyNode):
                            unwrap(fit), unwrap(cell_size), unwrap(gap), unwrap(font_size), unwrap(theme),
                            unwrap(path_labels), unwrap(columns, 0), captions if connected(captions) else None,
                            unwrap(caption_style, "below"), unwrap(label_direction, "auto"))
-        return IO.NodeOutput(torch.from_numpy(np.asarray(sheet, dtype=np.float32) / 255.0)[None])
+        pixels = np.asarray(sheet, dtype=np.float32)
+        pixels /= 255.0
+        return IO.NodeOutput(torch.from_numpy(pixels)[None])
 
 
 # ======================================================================= Video Grid
@@ -232,6 +250,9 @@ class VideoGrid(IO.ComfyNode):
     def execute(cls, videos, fit, cell_size, gap, font_size, theme, path_labels, fps, audio, columns=0,
                 label_direction="auto", caption_style="below", shape=None, row_labels=None, col_labels=None,
                 captions=None) -> IO.NodeOutput:
+        from contextlib import ExitStack
+        from itertools import count
+
         from comfy_api.latest import InputImpl
 
         tree, row_labels, col_labels = _grid_inputs(videos, shape, row_labels, col_labels)
@@ -253,51 +274,68 @@ class VideoGrid(IO.ComfyNode):
 
         size = lambda w, h: fit_box(w, h, sheet.cw, sheet.ch, fit)[:2]
         crop = (sheet.cw, sheet.ch) if fit == "fill" else None
-        cells = []  # (x, y, frames, fps, caption bar)
-        for i, clips in enumerate(rows):
-            for j, v in enumerate(clips):
-                frames, rate = media.clip_frames(v, size, crop)
-                if not len(frames):
-                    continue
-                h, w = frames.shape[1:3]
-                x, y = sheet.place(i, j, w, h)
-                bar = None
-                if cap_rows and style in ("overlay", "overlay top"):
-                    img = sheet.overlay(cap_rows[i][j], w)
-                    if img is not None:
-                        rgba = np.asarray(img, dtype=np.float32) / 255.0
-                        bar = (rgba[..., :3] * 255.0, rgba[..., 3:], style == "overlay top")
-                cells.append((x, y, frames, rate, bar))
-        if not cells:
-            raise ValueError("Video Grid: the videos have no frames")
-        out_fps = unwrap(fps) or max((c[3] for c in cells), default=0) or 24.0
-        length = max(len(c[2]) / (c[3] or out_fps) for c in cells)
-        count = max(1, math.ceil(length * out_fps - 1e-6))
-        background = np.asarray(sheet.image, dtype=np.uint8)
+        threads = max(1, min(4, 8 // sum(map(len, rows))))
 
-        def frames():
-            for k in range(count):
-                t = k / out_fps
-                buf = background.copy()
-                for x, y, f, r, bar in cells:
-                    frame = f[min(int(t * (r or out_fps) + 1e-6), len(f) - 1)]
-                    fh, fw = frame.shape[:2]
-                    buf[y:y + fh, x:x + fw] = frame
-                    if bar is not None:  # caption over the picture's bottom (or top)
-                        rgb, a, at_top = bar
-                        bh = min(rgb.shape[0], fh)
-                        y0 = y if at_top else y + fh - bh
-                        rgb, a = (rgb[:bh], a[:bh]) if at_top else (rgb[-bh:], a[-bh:])
-                        region = buf[y0:y0 + bh, x:x + fw].astype(np.float32)
-                        buf[y0:y0 + bh, x:x + fw] = (rgb * a + region * (1 - a)).astype(np.uint8)
-                yield buf
+        with ExitStack() as stack:
+            cells = []  # (x, y, frame reader, fps, caption bar)
+            tracks = []
+            include_audio = unwrap(audio) == "mix"
+            files = 0
+            for i, clips in enumerate(rows):
+                for j, v in enumerate(clips):
+                    path = media.plain_file(v)
+                    if path:
+                        files += 1
+                    read, rate, track = media.clip_frames(v, size, crop, path=path, stack=stack,
+                                                         threads=threads if files <= 16 else 0,
+                                                         include_audio=include_audio)
+                    if track is not None:
+                        tracks.append(track)
+                    first, _ = read(0)
+                    if first is None:
+                        continue
+                    h, w = first.shape[:2]
+                    del first
+                    x, y = sheet.place(i, j, w, h)
+                    bar = None
+                    if cap_rows and style in ("overlay", "overlay top"):
+                        img = sheet.overlay(cap_rows[i][j], w)
+                        if img is not None:
+                            rgba = np.asarray(img, dtype=np.float32) / 255.0
+                            bar = (rgba[..., :3] * 255.0, rgba[..., 3:], style == "overlay top")
+                    cells.append((x, y, read, rate, bar))
+            if not cells:
+                raise ValueError("Video Grid: the videos have no frames")
+            out_fps = unwrap(fps) or max((c[3] for c in cells), default=0) or 24.0
+            background = np.asarray(sheet.image, dtype=np.uint8)
 
-        sound = None
-        if unwrap(audio) == "mix":
-            sound = media.mix([media.video_audio(v) for clips in rows for v in clips if is_video(v)])
-        path = media.encode_mp4(frames(), count, out_fps, background.shape[1], background.shape[0], sound)
-        return IO.NodeOutput(InputImpl.VideoFromFile(path),
-                             ui={"images": [media.view_ref(path)], "animated": [True]})
+            def frames():
+                for k in count():
+                    active = False
+                    t = k / out_fps
+                    buf = background.copy()
+                    for x, y, read, rate, bar in cells:
+                        rate = rate or out_fps
+                        frame, index = read(int(t * rate + 1e-6))
+                        # An exhausted cell holds its last frame while any other clip is still playing.
+                        active |= k < (index + 1) / rate * out_fps - 1e-6
+                        fh, fw = frame.shape[:2]
+                        buf[y:y + fh, x:x + fw] = frame
+                        if bar is not None:  # caption over the picture's bottom (or top)
+                            rgb, a, at_top = bar
+                            bh = min(rgb.shape[0], fh)
+                            y0 = y if at_top else y + fh - bh
+                            rgb, a = (rgb[:bh], a[:bh]) if at_top else (rgb[-bh:], a[-bh:])
+                            region = buf[y0:y0 + bh, x:x + fw].astype(np.float32)
+                            buf[y0:y0 + bh, x:x + fw] = (rgb * a + region * (1 - a)).astype(np.uint8)
+                    if not active:
+                        break
+                    yield buf
+
+            sound = media.mix(tracks) if tracks else None
+            path = media.encode_mp4(frames(), None, out_fps, background.shape[1], background.shape[0], sound)
+            return IO.NodeOutput(InputImpl.VideoFromFile(path),
+                                 ui={"images": [media.view_ref(path)], "animated": [True]})
 
 
 # ======================================================================= Smart Resize
@@ -371,12 +409,31 @@ class SmartResize(IO.ComfyNode):
         crop_mode = "center" if crop else "disabled"
         out = image  # as it is when the size already fits: a clip of frames is not copied for nothing
         if (tw, th) != (w, h):
-            out = comfy.utils.common_upscale(image.movedim(-1, 1), tw, th, method, crop_mode).movedim(1, -1).clamp_(0, 1)
+            def resize(batch):
+                result = comfy.utils.common_upscale(batch.movedim(-1, 1), tw, th, method, crop_mode)
+                if result.ndim == 3:  # Comfy's PIL Lanczos path squeezes grayscale
+                    result = result[:, None]
+                return result.movedim(1, -1).clamp_(0, 1)
+
+            # Lanczos keeps a PIL image and a float copy per frame before stacking.
+            # Only keep those intermediates for a small slice of a long batch.
+            block = max(1, 4_000_000 // max(tw * th, w * h))
+            if method == "lanczos" and len(image) > block:
+                out = image.new_empty((len(image), th, tw, image.shape[-1]))
+                for start in range(0, len(image), block):
+                    out[start:start + block].copy_(resize(image[start:start + block]))
+            else:
+                out = resize(image)
         if mask is None:  # all of it: one frame of ones shown for every frame, not a clip's worth of memory
             m = torch.ones((1, th, tw), dtype=out.dtype).expand(out.shape[0], -1, -1)
         else:
             m = mask if mask.dim() == 3 else mask[None]
-            m = comfy.utils.common_upscale(m[:, None], tw, th, "bilinear", crop_mode)[:, 0].clamp(0, 1)
+            count = len(m)
+            if count > 1 and not m.stride(0):
+                m = m[:1]
+            m = comfy.utils.common_upscale(m[:, None], tw, th, "bilinear", crop_mode)[:, 0].clamp_(0, 1)
+            if len(m) != count:
+                m = m.expand(count, -1, -1)
         return IO.NodeOutput(out, m, tw, th)
 
 
@@ -392,6 +449,65 @@ def parse_indices(text: str, n: int) -> list[int]:
         if not -n <= i < n:
             raise IndexError(f"Batch Pick: index {i} out of range for a batch of {n}")
     return [i % n for i in idx]
+
+
+def _pick_file(video, indices):
+    """Keep only selected frames, using Comfy's own colour, orientation and padding conversions."""
+    path = media.plain_file(video)
+    decode = getattr(video, "_decode_frames", None)
+    if not path or not callable(decode):
+        return None
+    import av
+    from collections import deque
+
+    with av.open(path) as container:
+        stream = container.streams.video[0]
+        if not stream.frames:
+            return None  # duration × fps is unreliable for variable-rate video
+        try:
+            order = parse_indices(indices, stream.frames)
+        except IndexError:
+            return None  # verify against the decoded length
+        if not order:
+            return None
+        destinations = {}
+        for i, index in enumerate(order):
+            destinations.setdefault(index, []).append(i)
+        stream.thread_type = "AUTO"
+        try:
+            # Older Comfy versions may lack this iterator or have a different signature.
+            frames = decode(container, stream, None, [], deque(maxlen=0))
+        except TypeError:
+            return None
+        output = None
+        # A range (2-0) has absolute endpoints. Only a negative index or a
+        # length-dependent slice needs to verify the container's frame count.
+        verify_length = False
+        for token in re.split(r"[\s,;]+", str(indices)):
+            if token.startswith("-"):
+                verify_length = True
+                break
+            if ":" in token:
+                bounded = re.fullmatch(r"\d*:(\d+)(?::\d*)?", token)
+                if not bounded or int(bounded[1]) > stream.frames:
+                    verify_length = True
+                    break
+        seen = 0
+        for seen, frame in enumerate(frames, 1):
+            targets = destinations.pop(seen - 1, None)
+            if targets is None:
+                continue
+            if output is None:
+                output = np.empty((len(order), *frame.shape), dtype=np.float32)
+            if frame.dtype == np.uint8:
+                frame = np.divide(frame, 255, dtype=np.float32)
+            for i in targets:
+                output[i] = frame
+            if not destinations and not verify_length:
+                break
+        if destinations or (verify_length and seen != stream.frames):
+            return None
+        return torch.from_numpy(output)
 
 
 class BatchPick(IO.ComfyNode):
@@ -412,6 +528,9 @@ class BatchPick(IO.ComfyNode):
     @classmethod
     def execute(cls, images, indices) -> IO.NodeOutput:
         if is_video(images):
+            picked = _pick_file(images, indices)
+            if picked is not None:
+                return IO.NodeOutput(picked, len(picked))
             images = images.get_components().images
         idx = parse_indices(indices, int(images.shape[0]))
         if not idx:
@@ -522,11 +641,12 @@ class SplitGrid(IO.ComfyNode):
     @classmethod
     def execute(cls, image, rows, columns, find_gutters, inset) -> IO.NodeOutput:
         rows, cols, inset = int(unwrap(rows)), int(unwrap(columns)), int(unwrap(inset))
-        sheets = [im[k:k + 1] for im in image if im is not None for k in range(im.shape[0])]
+        sheets = (im[k:k + 1] for im in image if im is not None for k in range(im.shape[0]))
+        find_gutters = unwrap(find_gutters)
         out, previews = {}, []
         for b, sheet in enumerate(sheets):
             h, w = int(sheet.shape[1]), int(sheet.shape[2])
-            if unwrap(find_gutters):
+            if find_gutters:
                 gray = sheet[0].float().mean(-1).cpu().numpy()
                 ys, xs = grid_spans(flat_lines(gray, 1), rows), grid_spans(flat_lines(gray, 0), cols)
             else:

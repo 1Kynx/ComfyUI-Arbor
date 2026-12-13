@@ -75,7 +75,7 @@ class Panel(IO.ComfyNode):
         if data is not None:  # viewing: show what arrived, pass it on as data + tree
             values = data if isinstance(data, list) else [data]
             tree = to_tree(values)
-            payload = panel_payload(values)
+            payload = panel_payload(values, input_tree=tree)
             payload["source"] = "input"
             return IO.NodeOutput(tree.flat(), tree, ui={"arbor_panel": [payload]})
         tree = parse_text(unwrap(text, ""), unwrap(parse_numbers, True), unwrap(multiline, False))

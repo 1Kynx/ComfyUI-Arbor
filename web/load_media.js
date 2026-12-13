@@ -119,7 +119,6 @@ class MediaView {
 
   save() {
     this.write(formatList(this.groups));
-    this.updateInfo();
   }
 
   thumbURL(entry) {
@@ -146,12 +145,12 @@ class MediaView {
     this.body.style.display = text ? "none" : "";
     this.ta.style.display = text ? "" : "none";
     this.addBtn.style.display = text ? "none" : "";
+    this.body.textContent = "";
     if (text) {
       if (document.activeElement !== this.ta) this.ta.value = this.w("files")?.value ?? "";
       this.ta.placeholder = t("mediaTextPh");
       return;
     }
-    this.body.textContent = "";
     if (!this.groups.length) {
       this.body.appendChild(el("div", "arb-empty")).textContent = t("mediaEmpty");
       return;
@@ -163,8 +162,9 @@ class MediaView {
     const box = el("div", "arb-media-group" + (gi === this.current ? " on" : ""));
     box.addEventListener("pointerdown", () => {
       if (this.current !== gi) {
+        this.body.children[this.current]?.classList.remove("on");
         this.current = gi;
-        this.body.querySelectorAll(".arb-media-group").forEach((b, k) => b.classList.toggle("on", k === gi));
+        box.classList.add("on");
       }
     });
     const hd = box.appendChild(el("div", "arb-media-hd"));
@@ -250,7 +250,7 @@ class MediaView {
 
   /* ------------------------------------------------------- adding files */
 
-  add(entries, name) {
+  append(entries, name) {
     if (!entries.length) return;
     let g = this.groups[this.current];
     if (name != null || !g) {
@@ -258,15 +258,17 @@ class MediaView {
       this.groups.push(g);
       this.current = this.groups.length - 1;
     }
-    g.files.push(...entries);
-    this.save();
-    this.render();
+    for (const entry of entries) g.files.push(entry);
   }
 
   /* the system dialog opens where the last pick was, else next to the last file in the list */
   get start() {
-    const last = this.groups.flatMap((g) => g.files).pop();
-    return this.node.properties.arbor_dir || last || "";
+    if (this.node.properties.arbor_dir) return this.node.properties.arbor_dir;
+    for (let i = this.groups.length - 1; i >= 0; i--) {
+      const files = this.groups[i].files;
+      if (files.length) return files[files.length - 1];
+    }
+    return "";
   }
 
   remember(r) {
@@ -277,9 +279,12 @@ class MediaView {
   async pick() {
     const r = await systemDialog("any", this.start, t("dialogAdd"), { ok_label: t("dialogOk"), this_folder: t("thisFolder") });
     this.remember(r);
-    if (!r) return;
-    if (r.entries.length) this.add(r.entries);
-    for (const g of r.groups || []) this.add(g.files, g.name);
+    if (!r || (!r.entries.length && !r.groups?.length)) return;
+    // Import all folders before serializing the widget and building any thumbnails.
+    this.append(r.entries);
+    for (const g of r.groups || []) this.append(g.files, g.name);
+    this.save();
+    this.render();
   }
 }
 

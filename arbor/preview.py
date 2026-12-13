@@ -5,16 +5,18 @@ from __future__ import annotations
 import math
 import os
 from concurrent.futures import ThreadPoolExecutor
+from itertools import islice
 
 import torch
 from PIL import Image
 
 from .media import temp_file, video_info
-from .tree import DataTree, format_path
+from .tree import DataTree, format_path, to_tree
 
 PANEL_MAX_ITEMS = 2000
 PANEL_MAX_THUMBS = 64
 PANEL_MAX_CHARS = 20000
+PANEL_COPY_CHARS = 200000
 THUMB_PX = 160
 
 
@@ -128,7 +130,7 @@ def describe(v) -> tuple[str, str]:
     if hasattr(v, "get_dimensions") and hasattr(v, "get_frame_count"):  # comfy_api VideoInput
         return "video", _video_text(v)
     if isinstance(v, dict):
-        keys = ", ".join(list(map(str, v.keys()))[:6])
+        keys = ", ".join(map(str, islice(v, 6)))
         return "dict", "{" + keys + ("…" if len(v) > 6 else "") + "}"
     if isinstance(v, (list, tuple)):
         return "list", f"List ({len(v)})"
@@ -136,41 +138,58 @@ def describe(v) -> tuple[str, str]:
     return "object", f"<{name}>"
 
 
-def panel_payload(value) -> dict:
+def panel_payload(value, *, input_tree: DataTree | None = None) -> dict:
     """Everything the Panel front end needs to draw a value or tree."""
-    if isinstance(value, list) and len(value) == 1 and isinstance(value[0], DataTree):
-        tree, kind = value[0], "tree"
-    elif isinstance(value, list) and value and all(isinstance(v, DataTree) for v in value):
-        from .tree import to_tree
-        tree, kind = to_tree(value), "tree"
+    if isinstance(value, list) and value and all(isinstance(v, DataTree) for v in value):
+        tree = input_tree if input_tree is not None else to_tree(value)
+        kind, source = "tree", tree.items()
+        count, depth = tree.item_count, tree.depth
     else:
+        # Show the raw list, including None entries filtered from the output tree.
         items = value if isinstance(value, list) else [value]
-        tree, kind = DataTree({(0,): items}), ("list" if len(items) > 1 else "value")
+        kind = "list" if len(items) > 1 else "value"
+        tree, source = None, [((0,), items)]
+        count, depth = len(items), 1
 
     shown = 0
     thumbs = 0
+    images = {}
     branches = []
-    lines = []
-    for path, items in tree.items():
+    parts = []
+    remaining = PANEL_COPY_CHARS
+
+    def append(text):
+        nonlocal remaining
+        parts.append(text[:remaining])
+        remaining -= len(parts[-1])
+
+    for path, items in source:
         rows = []
         ps = format_path(path)
-        lines.append(ps)
+        if remaining:
+            append(("\n" if parts else "") + ps)
         for j, v in enumerate(items):
+            if not remaining and shown >= PANEL_MAX_ITEMS:
+                break
             t, text = describe(v)
-            lines.append(f"{j}\t{text}")
+            if remaining:
+                append(f"\n{j}\t")
+                append(text)
             if shown >= PANEL_MAX_ITEMS:
                 continue
             shown += 1
             row = {"t": t, "v": text if len(text) <= PANEL_MAX_CHARS else text[:PANEL_MAX_CHARS]}
             if len(text) > PANEL_MAX_CHARS:
                 row["len"] = len(text)  # front end marks it as cut
-            if t == "image" and thumbs < PANEL_MAX_THUMBS:
-                k = max(1, min(v.shape[1:3]) // (2 * THUMB_PX))  # every k-th pixel is plenty for a thumbnail
-                row["img"] = save_temp(to_pil(v[0, ::k, ::k]), "panel", THUMB_PX)
+            if t == "image" and thumbs < PANEL_MAX_THUMBS and v.numel():
+                if id(v) not in images:
+                    k = max(1, min(v.shape[1:3]) // (2 * THUMB_PX))
+                    images[id(v)] = save_temp(to_pil(v[0, ::k, ::k]), "panel", THUMB_PX)
+                row["img"] = images[id(v)]
                 thumbs += 1
             rows.append(row)
         branch = {"path": ps, "n": len(items), "items": rows}
-        name = tree.label(path, label_of)
+        name = tree.label(path, label_of) if tree is not None else None
         if name:
             branch["name"] = name
         branches.append(branch)
@@ -178,10 +197,10 @@ def panel_payload(value) -> dict:
         "kind": kind,
         "branches": branches,
         "stats": {
-            "branches": tree.branch_count,
-            "items": tree.item_count,
-            "depth": tree.depth,
-            "truncated": shown < tree.item_count,
+            "branches": len(branches),
+            "items": count,
+            "depth": depth,
+            "truncated": shown < count,
         },
-        "text": "\n".join(lines)[:200000],
+        "text": "".join(parts),
     }

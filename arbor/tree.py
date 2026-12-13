@@ -19,6 +19,7 @@ ComfyUI caches node outputs and hands the same object to several consumers.
 from __future__ import annotations
 
 import re
+from itertools import islice
 from typing import Any, Callable, Iterable, Iterator
 
 Path = tuple[int, ...]
@@ -26,16 +27,19 @@ MAX_COMBOS = 10000  # the most runs a node that multiplies its inputs makes
 
 
 class DataTree:
-    __slots__ = ("branches", "names")
+    __slots__ = ("branches", "names", "_rows")
 
     def __init__(self, branches: dict[Path, list] | None = None, names: dict[Path, Any] | None = None):
         self.branches: dict[Path, list] = {}
         if branches:
             for path, items in branches.items():
                 self.branches[tuple(int(i) for i in path)] = list(items)
+        self._rows: tuple[list, ...] | None = None
         # a name sits on a branch or on a parent path: {0} "Mira" names the group {0;0}, {0;1}, …
-        prefixes = {p[:k] for p in self.branches for k in range(1, len(p) + 1)}
-        self.names: dict[Path, Any] = {p: v for p, v in (names or {}).items() if p in prefixes}
+        self.names: dict[Path, Any] = {}
+        if names:
+            prefixes = {p[:k] for p in self.branches for k in range(1, len(p) + 1)}
+            self.names = {p: v for p, v in names.items() if p in prefixes}
 
     # ------------------------------------------------------------ queries
     def paths(self) -> list[Path]:
@@ -76,6 +80,9 @@ class DataTree:
 
     def __len__(self) -> int:
         return self.item_count
+
+    def __bool__(self) -> bool:
+        return any(self.branches.values())
 
     def __repr__(self) -> str:
         return f"DataTree({self.branch_count} branches, {self.item_count} items)"
@@ -189,8 +196,8 @@ def flip_matrix(tree: DataTree) -> DataTree:
     lengths, or differing at several indices) fall back to {0}, {1}, ….
     """
     paths = tree.paths()
-    rows = list(tree.branches.values())
-    width = max((len(r) for r in rows), default=0)
+    rows = tree.branches.values()
+    width = max(map(len, rows), default=0)
     lengths = {len(p) for p in paths}
     varying = [i for i in range(min(lengths, default=0)) if len({p[i] for p in paths}) > 1]
     if len(lengths) == 1 and len(varying) <= 1:
@@ -199,7 +206,12 @@ def flip_matrix(tree: DataTree) -> DataTree:
         path_of = lambda j: template[:locus] + (j,) + template[locus + 1:]
     else:
         path_of = lambda j: (j,)
-    return DataTree({path_of(j): [r[j] for r in rows if j < len(r)] for j in range(width)})
+    # Visit only actual items. A single long row need not pad or scan every shorter row.
+    columns = [[] for _ in range(width)]
+    for row in rows:
+        for j, value in enumerate(row):
+            columns[j].append(value)
+    return DataTree({path_of(j): column for j, column in enumerate(columns)})
 
 
 def shift_paths(tree: DataTree, offset: int) -> DataTree:
@@ -233,7 +245,7 @@ def entwine(trees: list[DataTree]) -> DataTree:
     names: dict[Path, Any] = {}
     for i, t in enumerate(trees):
         for p, items in t.items():
-            out[(i,) + p] = list(items)
+            out[(i,) + p] = items  # DataTree copies each branch
         names.update({(i,) + p: v for p, v in t.names.items()})
     return DataTree(out, names)
 
@@ -264,10 +276,11 @@ def renumber(tree: DataTree) -> DataTree:
 
 def branch_for(tree: DataTree, k: int) -> list | None:
     """Branch k of ``tree`` in order, repeating the last branch."""
-    if not tree.branches:
-        return None
-    rows = list(tree.branches.values())
-    return rows[min(k, len(rows) - 1)]
+    # Trees are immutable. Index the branch references once on first positional access.
+    if tree._rows is None:
+        tree._rows = tuple(tree.branches.values())
+    rows = tree._rows
+    return rows[min(k, len(rows) - 1)] if rows else None
 
 
 def match_item(tree: DataTree, k: int, j: int):
@@ -302,17 +315,24 @@ def match_branches(*trees: DataTree | None) -> tuple[list[tuple[Path, list]], Da
     return out, master
 
 
-def get_branch(tree: DataTree, path: Path | None = None, index: int | None = None) -> DataTree:
-    if path is not None:
+def get_branches(tree: DataTree, paths: Iterable[Path]) -> DataTree:
+    """Select paths in order, filtering the names once for the whole selection."""
+    out = {}
+    for path in paths:
         if path not in tree.branches:
             raise KeyError(f"Path {format_path(path)} not in tree; it has "
-                           + ", ".join(format_path(p) for p in tree.paths()[:8]))
-    else:
+                           + ", ".join(format_path(p) for p in islice(tree.branches, 8)))
+        out[path] = tree.branches[path]
+    return DataTree(out, tree.names)
+
+
+def get_branch(tree: DataTree, path: Path | None = None, index: int | None = None) -> DataTree:
+    if path is None:
         paths = tree.paths()
         if not paths:
             return DataTree()
         path = paths[index % len(paths)]
-    return DataTree({path: tree.branches[path]}, tree.names)
+    return get_branches(tree, (path,))
 
 
 # ---------------------------------------------------------------- list ops
@@ -408,13 +428,23 @@ def list_items(tree: DataTree, spec, wrap: bool = True) -> DataTree:
     ``spec`` is one index text for every branch, or a tree of indices whose
     branches pair with the list's in order (each branch picks its own items).
     """
-    def pick(k, items):
+    out = {}
+    previous, indices = None, []
+    for k, (path, items) in enumerate(tree.items()):
         n = len(items)
-        own = spec if not isinstance(spec, DataTree) else ", ".join(str(v) for v in (branch_for(spec, k) or []))
+        if wrap and not n:
+            out[path] = []
+            continue
+        own = ", ".join(map(str, branch_for(spec, k) or [])) if isinstance(spec, DataTree) else str(spec)
+        # Slices depend on branch length. Reuse just the last parse for regular grids.
+        if (own, n) != previous:
+            indices = parse_indices(own, n)
+            previous = (own, n)
         if wrap:
-            return [items[i % n] for i in parse_indices(own, n)] if n else []
-        return [items[i] if -n <= i < n else None for i in parse_indices(own, n)]
-    return DataTree({p: pick(k, items) for k, (p, items) in enumerate(tree.items())}, tree.names)
+            out[path] = [items[i % n] for i in indices]
+        else:
+            out[path] = [items[i] if -n <= i < n else None for i in indices]
+    return DataTree(out, tree.names)
 
 
 def dispatch(tree: DataTree, pattern) -> tuple[DataTree, DataTree]:
@@ -422,8 +452,11 @@ def dispatch(tree: DataTree, pattern) -> tuple[DataTree, DataTree]:
     a, b = {}, {}
     for k, (path, items) in enumerate(tree.items()):
         pat = _branch_pattern(pattern, k)
-        a[path] = [v for j, v in enumerate(items) if pat[j % len(pat)]]
-        b[path] = [v for j, v in enumerate(items) if not pat[j % len(pat)]]
+        size = len(pat)
+        yes, no = [], []
+        for j, v in enumerate(items):
+            (yes if pat[j % size] else no).append(v)
+        a[path], b[path] = yes, no
     return DataTree(a, tree.names), DataTree(b, tree.names)
 
 
@@ -457,7 +490,7 @@ def repeat_to(tree: DataTree, shape: DataTree, mode: str = "each") -> DataTree:
     own = list(tree.items())
     for k, (path, target) in enumerate(shape.items()):
         n = len(target)
-        src = branch_for(tree, k) or []
+        key, src = own[min(k, len(own) - 1)] if own else (None, [])
         m = len(src)
         if not m:
             out[path] = []
@@ -466,7 +499,7 @@ def repeat_to(tree: DataTree, shape: DataTree, mode: str = "each") -> DataTree:
         else:
             out[path] = [src[j % m] for j in range(n)]
         if path not in names and own:
-            name = tree.names.get(own[min(k, len(own) - 1)][0])
+            name = tree.names.get(key)
             if name is not None:
                 names[path] = name
     return DataTree(out, names)

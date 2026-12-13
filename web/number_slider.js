@@ -78,29 +78,32 @@ class SliderView {
     // drag = set (absolute; Shift = 10x finer, relative) · click without moving = type
     let press = null;
     bar.addEventListener("pointerdown", (e) => {
-      if (e.button !== 0 || bar.querySelector("input")) return;
+      if (press || e.button !== 0 || bar.querySelector("input")) return;
       bar.setPointerCapture(e.pointerId);
-      press = { x: e.clientX, v: this.state.v, dragging: false };
+      press = { id: e.pointerId, x: e.clientX, v: this.state.v, dragging: false };
     });
     bar.addEventListener("pointermove", (e) => {
-      if (!press) return;
+      if (!press || e.pointerId !== press.id) return;
       if (!press.dragging && Math.abs(e.clientX - press.x) < DRAG_PX) return;
       if (!press.dragging) {
         press.dragging = true;
         bar.classList.add("drag");
       }
-      if (e.shiftKey) {
-        const { lo, hi } = this.state;
-        const dx = e.clientX - press.x;
-        this.write({ value: press.v + (dx / Math.max(1, bar.clientWidth)) * (hi - lo) / 10 });
-      } else {
-        this.setFromX(e.clientX);
+      const state = this.state;
+      const { lo, hi } = state;
+      const rect = bar.getBoundingClientRect();
+      const width = Math.max(1, rect.width);
+      const raw = e.shiftKey
+        ? press.v + (e.clientX - press.x) / width * (hi - lo) / 10
+        : lo + (e.clientX - rect.left) / width * (hi - lo);
+      const value = this.moveTo(raw, state);
+      if (!e.shiftKey) {
         press.x = e.clientX;
-        press.v = this.state.v;
+        press.v = value;
       }
     });
     const release = (e) => {
-      if (!press) return;
+      if (!press || e.pointerId !== press.id) return;
       const clicked = !press.dragging;
       press = null;
       bar.classList.remove("drag");
@@ -109,6 +112,7 @@ class SliderView {
     };
     bar.addEventListener("pointerup", release);
     bar.addEventListener("pointercancel", release);
+    bar.addEventListener("lostpointercapture", release);
 
     bar.addEventListener("wheel", (e) => {
       if (bar.querySelector("input")) return;
@@ -127,20 +131,20 @@ class SliderView {
       e.stopPropagation();
     });
     isolatePointer(root);
-    this.render();
   }
 
-  setFromX(x) {
-    const { lo, hi } = this.state;
-    const r = this.bar.getBoundingClientRect();
-    const f = Math.min(1, Math.max(0, (x - r.left) / Math.max(1, r.width)));
-    this.write({ value: lo + f * (hi - lo) });
+  moveTo(raw, { lo, hi, step, v }) {
+    // Pointer moves within the same step do not change the workflow.
+    const value = snap(raw, lo, hi, step);
+    if (value !== v) this.write({ value: raw });
+    return value;
   }
 
   nudge(steps) {
-    const { v, step, lo, hi } = this.state;
+    const state = this.state;
+    const { v, step, lo, hi } = state;
     const unit = step > 0 ? step : (hi - lo) / 100 || 0.01;
-    this.write({ value: v + steps * unit });
+    this.moveTo(v + steps * unit, state);
   }
 
   /* write into the hidden widgets, then normalise value to range and step */
@@ -149,11 +153,10 @@ class SliderView {
       const w = this.w(k);
       if (w) w.value = val;
     }
-    const { lo, hi, step } = this.state;
+    const { lo, hi, v } = this.state;
     const wmin = this.w("min"), wmax = this.w("max");
     if (wmin && wmax && Number(wmin.value) > Number(wmax.value)) [wmin.value, wmax.value] = [lo, hi];
     const wv = this.w("value");
-    const v = snap(Number(wv?.value ?? lo), lo, hi, step);
     if (wv && wv.value !== v) wv.value = v;
     markChanged(this.node);
     this.render();
