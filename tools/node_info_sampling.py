@@ -50,15 +50,22 @@ The native H3 MT decoder blends five overlapping frames with the original VAE we
 """))
 
 node("Arbor_H3TiledRefine", en=dict(
-    desc="Reduce memory use by sampling MiniMax H3 in overlapping spatial tiles and blending them at each step. Each tile covers the current time window. Guides, denoise masks and matching reference videos are cropped to the tile.",
+    desc="Sample the MiniMax H3 starting latent in overlapping spatial tiles to reduce memory use. Each tile keeps the whole time window and all reference pictures. Guides, denoise masks and matching reference videos are cropped to the tile. Predictions are blended at each step.",
     inputs={"model": "A MiniMax H3 model, after its LoRAs and attention patches (Chunk FeedForward, Block Sparse Attention).",
-            "tiles_x": "Tiles across. Set both axes to 0 for automatic sizing. Short sparse-attention reference passes can use fewer tiles. Set both to 1 to disable splitting.",
+            "tiles_x": "Tiles across. Set both axes to 0 for automatic sizing. Sparse attention can use fewer tiles with reference pictures or one synchronized video. Set both to 1 to disable splitting.",
             "tiles_y": "Tiles down. 0 = auto.",
             "overlap": "Shared pixels between adjacent tiles. Start at 128. A smaller overlap saves work but gives moving subjects less shared context. A value of 0 can expose seams.",
             "guide_mask": "Where the guide counts, at any size, one mask per frame or one for all. The guide is a second copy of the video's tokens; only those inside the mask (grown by a token) go in. The masked area follows the guide; the rest keeps only what the start latent holds, so at high start noise it is redrawn (new faces, new detail) and at low noise it stays close. Fewer tokens run faster: with a third of the frame masked a step takes about half as long. For more margin than the one guide token (32 px) always kept around it, grow the mask first with Grow Mask. Not connected: the whole guide."},
     outputs=["The model, patched to sample in tiles. Connect it to the guider (BasicGuider)."],
     doc="""## What it is for
-Re-sampling an existing video at low denoise — detail repair, an upscale pass — so the result stays close to the original. The encoded original is the start latent, a few steps from sigma ≈ 0.5–0.7. That latent already fixes composition and motion, so every tile only has to add local detail.
+Refine an existing video or an upscaled first pass at low denoise. The starting latent supplies the composition and motion.
+
+## Second pass with reference pictures only
+- Connect the **first pass AV latent → MiniMax H3 Latent Upscale With Model → second sampler's `latent_image`**. Keep the video and audio streams together. Resizing clears the noise mask, so apply any audio protection after upscaling.
+- Connect the pictures and video VAE to **MiniMax H3 Reference to Video**. Send `positive` to BasicGuider. Leave the node's empty latent output disconnected. Use `<Picture 1>` in the prompt. Without the VAE the pictures reach only the text encoder.
+- Connect the **Tiled Refine** model output to the same BasicGuider. Each tile sees all pictures and its part of the noisy starting video. A reference video is optional.
+
+With standard H3 noise injection, the starting latent has weight `1 − σ` in unmasked video regions. A first σ of 1 removes it entirely. For a close refinement try a descending schedule starting around 0.5–0.7. This weight describes the initial mixture only.
 
 ## How it works
 Each tile covers the current time window. Arbor places video, guide and reference patches in the original frame's coordinates. The same point has the same position in both tiles. Audio covers the whole window and its predictions are averaged. Set the audio noise mask to 0 to keep the original soundtrack.
@@ -74,7 +81,7 @@ Start with 2 × 2 tiles and 128 px of overlap for a 2K refinement. A wider overl
 For a close-up, take the same short interval from the reference video and starting latent. Hold the seed, prompt and schedule fixed. Compare 2 × 2 against 1 × 1 without a guide mask, using 39 frames or 22 if memory is tight. If only the tiled result distorts the eyes or mouth, try a grid that keeps the face in one tile. For a centred portrait, one tile across and two down removes the vertical seam. Check where the horizontal seam falls. If the face still spans two tiles, compare 160 or 192 px of overlap.
 
 ## Auto tiles
-With both axes set to 0, Arbor can use fewer, larger tiles for a single synchronized reference video. This applies to dynamic VRAM on CUDA cards with at least 15 GiB of VRAM and native Model Sparse Attention, with a prebuilt H3 layout and no guide frames or guide mask. Arbor estimates the number of video, reference, prompt and audio tokens. Short clips can fit in a single pass. If the larger tiles run out of memory, Arbor retries with the standard grid.
+With both axes set to 0, Arbor can use fewer, larger tiles for pictures alone or one synchronized reference video. This requires dynamic VRAM on a CUDA card with at least 15 GiB of VRAM, native Model Sparse Attention and a prebuilt H3 layout without guide frames or a guide mask. The estimate includes every picture, the entire prompt and the current window's video and audio. Short clips may fit in one pass. Check `tiles` and `full reference images per tile` in the console. If larger tiles run out of memory, Arbor retries with the standard grid.
 
 The standard grid at 128 px overlap is shown below.
 
@@ -92,20 +99,27 @@ The standard grid at 128 px overlap is shown below.
 - Pair it with **Add Guide Frames for MiniMax H3** to anchor the original's frames; the guides are cropped to every tile.
 
 ## Reference pictures and videos
-Connect the source video to **MiniMax H3 Reference to Video**. For a reference of the same duration and within 3% of the target aspect ratio, each tile uses the matching crop and the corresponding visual tokens in the prompt. The text keeps its original positions even across context windows. Other references go to each tile in full.
+If you also use a reference video of the same duration and within 3% of the target aspect ratio, each tile uses the matching crop and the corresponding visual tokens in the prompt. The text keeps its original positions even across context windows. Other references go to each tile in full.
 
 If lettering appears inside a tile, check the same frame in the source. When only a video is connected, try a short refinement prompt referring to `<Video 1>` and leave out references to disconnected images. Keep the first pass unchanged. With **Model Sparse Attention**, statistics are kept separately for each tile and time window. Bypass sparse attention in a separate short run to isolate its effect.
 """), zh=dict(
     name="MiniMax H3 分块精修",
-    desc="把 MiniMax H3 每一步的画面切成重叠的空间块分别采样，每步羽化融合，降低显存。每块保留当前时间窗口内的全部帧，引导帧、去噪蒙版和同画面的参考视频按块同步裁剪。",
+    desc="将 MiniMax H3 的起始潜空间按画面分块采样，每步融合重叠区域，降低显存占用。每块保留当前窗口的全部帧和完整参考图。引导帧、去噪蒙版和同画面的参考视频按块同步裁剪。",
     inputs={"model": ("模型", "MiniMax H3 模型，接在 LoRA 和注意力补丁（Chunk FeedForward、Block Sparse Attention）之后。"),
-            "tiles_x": ("横向块数", "横向分几块。横纵均设为 0 时自动选择。短片接同步参考视频和稀疏注意力时可减少分块。横纵均设为 1 时关闭空间分块。"),
+            "tiles_x": ("横向块数", "横向分几块。横纵均设为 0 时自动选择。启用稀疏注意力后，纯参考图或单路同步参考视频可自动减少分块。横纵均设为 1 时关闭空间分块。"),
             "tiles_y": ("纵向块数", "纵向分几块。0 = 自动。"),
             "overlap": ("重叠", "相邻块共享的像素数。建议先用 128。调小可减少计算，但运动主体跨块时可用的共同画面也会减少。设为 0 可能出现接缝。"),
             "guide_mask": ("引导蒙版", "引导在哪里起作用，尺寸不限，每帧一张或全部共用一张。引导是视频 token 的第二份拷贝，只有蒙版内（外扩一个 token）的那部分送进模型。蒙版内跟随引导；蒙版外只保留起始 latent 里的内容：起始噪声高时会重画（新的脸、新的细节），噪声低时变化不大。token 少了就更快：蒙版占画面三分之一时每步约省一半。蒙版周围固定多留一个引导 token（32 px）；要留更多就先接 Grow Mask 扩大蒙版。不接时用完整引导。")},
     outputs=[("模型", "按块采样的模型，接到引导器（BasicGuider）。")],
     doc="""## 用途
-在原视频基础上低去噪二次采样——细节修复、放大精修——结果尽量贴近原片。原片编码成起始 latent，从 sigma ≈ 0.5–0.7 采几步。构图和动作已经由 latent 决定，每块只需补局部细节。
+对已有视频或放大后的一采结果做低去噪精修。起始潜空间为二采提供原片的构图和动作。
+
+## 二采只接参考图
+- 将**一采 AV 潜空间 → MiniMax H3 Latent Upscale With Model → 二采采样器的 `latent_image`** 连起来。保留视频和音频两路。放大改变尺寸时会移除噪声蒙版，如需保留原声，请在放大后设置音频蒙版。
+- **MiniMax H3 参考转视频**接参考图和视频 VAE，用 `<Picture 1>` 指代第一张图。将 `positive` 接到 BasicGuider，留空该节点的空潜空间输出。未接视频 VAE 时，参考图仅进入文本编码器。
+- 将**分块精修**的模型输出接到同一个 BasicGuider。每块能看到全部参考图，以及加噪后的一采画面中对应的区域。可以不接参考视频。
+
+H3 默认加噪时，未遮罩视频区域的起始潜空间权重为 `1 − σ`。首个 σ 为 1 时，一采画面信息会被噪声完全覆盖。想保留原片可先试从 0.5–0.7 开始的递减序列。这个权重仅描述初始混合比例。
 
 ## 原理
 每块处理当前时间窗口内的全部帧。视频、引导帧和同步参考视频都沿用整张画面的坐标，同一个细节在相邻两块中的位置保持一致。各块共享音频并对预测取平均。要保留原声，可把音频噪声蒙版设为 0。
@@ -121,7 +135,7 @@ H3 每个补丁覆盖 2 × 2 个潜空间单元。节点会保留边缘不完整
 近景人脸变形时，从参考视频和起始潜空间取同一段 39 帧，显存紧张时可用 22 帧。固定种子、提示词和采样调度，不接引导蒙版，对比 2 × 2 和 1 × 1。若只有分块时五官错位，优先让整张脸落在同一块内。竖屏居中特写可试横向 1 块、纵向 2 块，避开左右分块穿过鼻梁的接缝，同时检查上下接缝的位置。若仍跨块，再对比重叠 160 或 192 像素。
 
 ## 自动分块
-横纵均设为 0 时，若只接一路同步参考视频，节点会根据视频、参考、提示词及音频的 token 数量尝试减少分块。短片可能整帧采样。此优化适用于至少 15 GiB 显存的 CUDA 显卡，需要开启动态显存、使用原生 Model Sparse Attention，并有 H3 预建布局。接入引导帧或引导蒙版时使用常规网格。若较大的分块显存不足，节点会自动退回常规网格重试。
+横纵均设为 0 时，纯参考图或单路同步参考视频都可以自动减少分块。节点会计入所有完整参考图、提示词和当前窗口的视频及音频，短片可能整帧采样。控制台的 `tiles` 表示实际块数，`full reference images per tile` 表示每块接收的完整参考图潜空间数量。此优化适用于至少 15 GiB 显存的 CUDA 显卡，需要开启动态显存、使用原生 Model Sparse Attention，并有 H3 预建布局。接入引导帧或引导蒙版时使用常规网格。若较大的分块显存不足，节点会自动退回常规网格重试。
 
 下表为重叠 128 像素时的常规网格。
 
@@ -139,7 +153,7 @@ H3 每个补丁覆盖 2 × 2 个潜空间单元。节点会保留边缘不完整
 - 配合 **MiniMax H3 逐帧引导** 锚定原片的帧；引导会裁到每一块。
 
 ## 参考图和参考视频
-将原片接入 **MiniMax H3 参考转视频**。参考视频与目标时长一致、宽高比相差小于 3% 时，各块会使用对应的参考裁片和提示词中的画面 token。文字保留原来的位置，搭配上下文窗口时也一样。其他参考图和参考视频会完整送进每一块。
+如果还接入了参考视频，且它与目标时长一致、宽高比相差小于 3%，各块会使用对应的参考裁片和提示词中的画面 token。文字保留原来的位置，搭配上下文窗口时也一样。其他参考图和参考视频会完整送进每一块。
 
 若块内出现白色文字，先对照一采的同一帧。二采只接视频时，可保留一采设置，单独把二采提示词缩短为针对 `<Video 1>` 的精修指令，去掉未接入的图片引用。配合 **Model Sparse Attention** 时，各块和各时间窗口分别保留注意力统计值。另做一次短片对照，单独旁路稀疏注意力，检查它对画面的影响。
 """))

@@ -1427,7 +1427,7 @@
   },
   "Arbor_H3TiledRefine": {
     "display_name": "Tiled Refine for MiniMax H3",
-    "description": "Reduce memory use by sampling MiniMax H3 in overlapping spatial tiles and blending them at each step. Each tile covers the current time window. Guides, denoise masks and matching reference videos are cropped to the tile.",
+    "description": "Sample the MiniMax H3 starting latent in overlapping spatial tiles to reduce memory use. Each tile keeps the whole time window and all reference pictures. Guides, denoise masks and matching reference videos are cropped to the tile. Predictions are blended at each step.",
     "inputs": {
       "model": {
         "name": "model",
@@ -1435,7 +1435,7 @@
       },
       "tiles_x": {
         "name": "tiles_x",
-        "tooltip": "Tiles across. Set both axes to 0 for automatic sizing. Short sparse-attention reference passes can use fewer tiles. Set both to 1 to disable splitting."
+        "tooltip": "Tiles across. Set both axes to 0 for automatic sizing. Sparse attention can use fewer tiles with reference pictures or one synchronized video. Set both to 1 to disable splitting."
       },
       "tiles_y": {
         "name": "tiles_y",

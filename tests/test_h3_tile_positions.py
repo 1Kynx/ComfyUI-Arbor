@@ -33,6 +33,9 @@ def collect(wrapper, video, audio, text, payload):
         v, a = unpack_latents(z, latent_shapes)
         y, x = divmod(int(v[0, 0, 0, 0, 0]), video.shape[-1])
         box = (y, y + v.shape[-2], x, x + v.shape[-1])
+        if v.shape[-2:] != video.shape[-2:]:
+            # A model wrapper can use these bounds to crop a full-frame HD prefix.
+            torch.testing.assert_close(kwargs["transformer_options"]["arbor_h3_tile"], box)
         torch.testing.assert_close(a, audio)
         result[box] = (c_crossattn, minimax_payload)
         return z
@@ -48,7 +51,93 @@ def pixels(t, h, w):
     return torch.arange(h * w, dtype=torch.float32).view(1, 1, 1, h, w).expand(1, 24, t, h, w).clone()
 
 
+def picture(h, w):
+    return {"kind": "image", "latent": pixels(1, h, w), "latent_h": h, "latent_w": w}
+
+
 class TileCoordinates(unittest.TestCase):
+    def test_upscaled_av_keeps_whole_pictures_and_prompt_in_every_tile(self):
+        t, h, w = 7, 16, 24
+        video, audio = pixels(t, h, w), torch.ones(1, 32, 2, 37)
+        # A picture the size of the target is still an independent reference.
+        refs = [picture(8, 12), picture(h, w)]
+        tags = torch.tensor([1] * 3 + [0] * 26 + [1] * 2 + [0] * 98 + [1] * 5)
+        text = torch.arange(len(tags), dtype=torch.float32).view(1, -1, 1)
+        full = PackedLayout(len(tags), t, h, w, 37, refs=refs)
+        payload = {"refs": refs, "text_token_tags": tags, "layout": full,
+                   "cond_video_latents": [r["latent"] for r in refs]}
+        wrapper = tiles.make_wrapper(2, 2, 4, 4, sparse_auto=True)
+        got = collect(wrapper, video, audio, text, payload)
+        self.assertEqual(len(got), 4)
+        for (y, bottom, x, right), (embeds, tile) in got.items():
+            self.assertIs(embeds, text)
+            self.assertIs(tile["text_token_tags"], tags)
+            for ref, latent in zip(refs, tile["cond_video_latents"], strict=True):
+                self.assertIs(latent, ref["latent"])
+            layout = tile["layout"]
+            for (a, b, kind), (i, j, name) in zip(full.segments, layout.segments, strict=True):
+                self.assertEqual(kind, name)
+                expected = full.position_ids[a:b]
+                if kind == "video":
+                    expected = expected.view(t, h//2, w//2, 3)[:, y//2:bottom//2, x//2:right//2]
+                torch.testing.assert_close(layout.position_ids[i:j], expected.reshape(-1, 3))
+
+    def test_auto_grid_counts_static_pictures_in_full_and_uses_window_audio(self):
+        h, w = 90, 160
+        refs = [picture(48, 84)]
+        text = torch.zeros(1, 2064, 1)
+        for t, audio_t, expected in ((12, 65, 1), (37, 207, 3), (107, 603, 4)):
+            layout = PackedLayout(text.shape[1], t, h, w, audio_t, refs=refs)
+            payload = {"refs": refs, "layout": layout, "cond_video_latents": [refs[0]["latent"]]}
+            video = pixels(1, h, w)[:, :1].expand(1, 1, t, h, w)
+            audio = torch.zeros(1, 32, 2, audio_t)
+            auto = tiles.make_wrapper(0, 0, 8, 8, sparse_auto=True)
+            got = collect(auto, video, audio, text, payload)
+            self.assertEqual(len(got), expected)
+            for _, tile in got.values():
+                self.assertIs(tile["cond_video_latents"][0], refs[0]["latent"])
+            if t == 37:
+                plain = tiles.make_wrapper(0, 0, 8, 8)
+                self.assertEqual(len(collect(plain, video, audio, text, payload)), 4)
+                self.assertIsNone(tiles._sparse_grid(dict(payload, keyframes=[{}]), (t, h, w), audio_t, 8))
+
+        # Core keeps the 124-frame layout for picture-only conditioning.
+        # A 39-frame window with both pictures exactly fills the larger-tile budget.
+        refs = [picture(128, 224), picture(128, 224)]
+        n = 65536 - 12 * h * w // 4 - 2 * 65 - 2 * 128 * 224 // 4
+        payload = {"refs": refs, "layout": PackedLayout(n, 37, h, w, 207, refs=refs)}
+        self.assertEqual(tiles._sparse_grid(payload, (12, h, w), 65, 8), (1, 1))
+        self.assertEqual(tiles._sparse_grid(payload, (12, h, w), 66, 8), (1, 2))
+        self.assertIsNone(tiles._sparse_grid(payload, (12, h, w + 2), 65, 8))
+
+    def test_whole_frame_windows_share_geometry_but_not_attention_statistics(self):
+        h, w = 90, 160
+        ref = picture(48, 84)
+        full = PackedLayout(128, 37, h, w, 207, refs=[ref])
+        payload = {"refs": [ref], "layout": full, "cond_video_latents": [ref["latent"]]}
+        x, shapes = pack_latents([torch.zeros(1, 1, 12, h, w), torch.zeros(1, 32, 2, 65)])
+        auto = tiles.make_wrapper(0, 0, 8, 8, sparse_auto=True)
+        layouts, ids = [], []
+
+        def predict(z, t, minimax_payload, transformer_options, **kw):
+            self.assertEqual(transformer_options["arbor_h3_tile"], (0, h, 0, w))
+            layouts.append(minimax_payload["layout"])
+            ids.append(transformer_options["uuids"][0])
+            return z
+
+        for start in (0, 10, 0):
+            opts = {"uuids": ["branch"], "context_window": SimpleNamespace(index_list=[start])}
+            c = {"latent_shapes": shapes, "c_crossattn": torch.ones(1, 128, 1),
+                 "minimax_payload": payload, "transformer_options": opts}
+            auto(predict, {"input": x, "timestep": None, "c": c})
+            self.assertNotIn("arbor_h3_tile", opts)
+        self.assertEqual(len(layouts), 3)
+        self.assertEqual(layouts[0].signature, (128, 12, h, w, 65))
+        self.assertTrue(all(layout is layouts[0] for layout in layouts))
+        self.assertIs(payload["layout"], full)
+        self.assertNotEqual(ids[0], ids[1])
+        self.assertEqual(ids[0], ids[2])
+
     def test_portrait_refinement_keeps_all_reference_times_aligned(self):
         # 362 frames at 1536 x 2688, a half-size video reference, 128 px overlap.
         # Qwen samples 31 frames. Its last block holds the unpaired final frame.
@@ -96,10 +185,10 @@ class TileCoordinates(unittest.TestCase):
             return {"refs": [ref], "layout": layout, "cond_video_latents": [latent]}
 
         short = case(12, 2064)
-        self.assertEqual(tiles._sparse_grid(short, (12, h, w), 8), (1, 1))
-        self.assertEqual(tiles._sparse_grid(case(37, 6100), (37, h, w), 8), (2, 2))
-        self.assertIsNone(tiles._sparse_grid(case(107, 16000), (107, h, w), 8))
-        self.assertIsNone(tiles._sparse_grid({}, (12, h, w), 8))
+        self.assertEqual(tiles._sparse_grid(short, (12, h, w), 65, 8), (1, 1))
+        self.assertEqual(tiles._sparse_grid(case(37, 6100), (37, h, w), 65, 8), (2, 2))
+        self.assertIsNone(tiles._sparse_grid(case(107, 16000), (107, h, w), 65, 8))
+        self.assertIsNone(tiles._sparse_grid({}, (12, h, w), 65, 8))
 
         x, shapes = pack_latents([torch.ones(1, 1, 12, h, w), torch.ones(1, 32, 2, 65)])
         args = {"input": x, "timestep": None, "c": {"latent_shapes": shapes, "minimax_payload": short}}

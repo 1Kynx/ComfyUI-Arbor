@@ -1,13 +1,13 @@
 # Tiled Refine for MiniMax H3
 
-Reduce memory use by sampling MiniMax H3 in overlapping spatial tiles and blending them at each step. Each tile covers the current time window. Guides, denoise masks and matching reference videos are cropped to the tile.
+Sample the MiniMax H3 starting latent in overlapping spatial tiles to reduce memory use. Each tile keeps the whole time window and all reference pictures. Guides, denoise masks and matching reference videos are cropped to the tile. Predictions are blended at each step.
 
 ## Inputs
 
 - **model** · *MODEL*  
   A MiniMax H3 model, after its LoRAs and attention patches (Chunk FeedForward, Block Sparse Attention).
 - **tiles_x** · *INT*  
-  Tiles across. Set both axes to 0 for automatic sizing. Short sparse-attention reference passes can use fewer tiles. Set both to 1 to disable splitting.
+  Tiles across. Set both axes to 0 for automatic sizing. Sparse attention can use fewer tiles with reference pictures or one synchronized video. Set both to 1 to disable splitting.
 - **tiles_y** · *INT*  
   Tiles down. 0 = auto.
 - **overlap** · *INT*  
@@ -21,7 +21,14 @@ Reduce memory use by sampling MiniMax H3 in overlapping spatial tiles and blendi
   The model, patched to sample in tiles. Connect it to the guider (BasicGuider).
 
 ## What it is for
-Re-sampling an existing video at low denoise — detail repair, an upscale pass — so the result stays close to the original. The encoded original is the start latent, a few steps from sigma ≈ 0.5–0.7. That latent already fixes composition and motion, so every tile only has to add local detail.
+Refine an existing video or an upscaled first pass at low denoise. The starting latent supplies the composition and motion.
+
+## Second pass with reference pictures only
+- Connect the **first pass AV latent → MiniMax H3 Latent Upscale With Model → second sampler's `latent_image`**. Keep the video and audio streams together. Resizing clears the noise mask, so apply any audio protection after upscaling.
+- Connect the pictures and video VAE to **MiniMax H3 Reference to Video**. Send `positive` to BasicGuider. Leave the node's empty latent output disconnected. Use `<Picture 1>` in the prompt. Without the VAE the pictures reach only the text encoder.
+- Connect the **Tiled Refine** model output to the same BasicGuider. Each tile sees all pictures and its part of the noisy starting video. A reference video is optional.
+
+With standard H3 noise injection, the starting latent has weight `1 − σ` in unmasked video regions. A first σ of 1 removes it entirely. For a close refinement try a descending schedule starting around 0.5–0.7. This weight describes the initial mixture only.
 
 ## How it works
 Each tile covers the current time window. Arbor places video, guide and reference patches in the original frame's coordinates. The same point has the same position in both tiles. Audio covers the whole window and its predictions are averaged. Set the audio noise mask to 0 to keep the original soundtrack.
@@ -37,7 +44,7 @@ Start with 2 × 2 tiles and 128 px of overlap for a 2K refinement. A wider overl
 For a close-up, take the same short interval from the reference video and starting latent. Hold the seed, prompt and schedule fixed. Compare 2 × 2 against 1 × 1 without a guide mask, using 39 frames or 22 if memory is tight. If only the tiled result distorts the eyes or mouth, try a grid that keeps the face in one tile. For a centred portrait, one tile across and two down removes the vertical seam. Check where the horizontal seam falls. If the face still spans two tiles, compare 160 or 192 px of overlap.
 
 ## Auto tiles
-With both axes set to 0, Arbor can use fewer, larger tiles for a single synchronized reference video. This applies to dynamic VRAM on CUDA cards with at least 15 GiB of VRAM and native Model Sparse Attention, with a prebuilt H3 layout and no guide frames or guide mask. Arbor estimates the number of video, reference, prompt and audio tokens. Short clips can fit in a single pass. If the larger tiles run out of memory, Arbor retries with the standard grid.
+With both axes set to 0, Arbor can use fewer, larger tiles for pictures alone or one synchronized reference video. This requires dynamic VRAM on a CUDA card with at least 15 GiB of VRAM, native Model Sparse Attention and a prebuilt H3 layout without guide frames or a guide mask. The estimate includes every picture, the entire prompt and the current window's video and audio. Short clips may fit in one pass. Check `tiles` and `full reference images per tile` in the console. If larger tiles run out of memory, Arbor retries with the standard grid.
 
 The standard grid at 128 px overlap is shown below.
 
@@ -55,6 +62,6 @@ The standard grid at 128 px overlap is shown below.
 - Pair it with **Add Guide Frames for MiniMax H3** to anchor the original's frames; the guides are cropped to every tile.
 
 ## Reference pictures and videos
-Connect the source video to **MiniMax H3 Reference to Video**. For a reference of the same duration and within 3% of the target aspect ratio, each tile uses the matching crop and the corresponding visual tokens in the prompt. The text keeps its original positions even across context windows. Other references go to each tile in full.
+If you also use a reference video of the same duration and within 3% of the target aspect ratio, each tile uses the matching crop and the corresponding visual tokens in the prompt. The text keeps its original positions even across context windows. Other references go to each tile in full.
 
 If lettering appears inside a tile, check the same frame in the source. When only a video is connected, try a short refinement prompt referring to `<Video 1>` and leave out references to disconnected images. Keep the first pass unchanged. With **Model Sparse Attention**, statistics are kept separately for each tile and time window. Bypass sparse attention in a separate short run to isolate its effect.

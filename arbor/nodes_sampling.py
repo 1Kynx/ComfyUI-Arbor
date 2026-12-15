@@ -110,29 +110,46 @@ def auto_grid(h: int, w: int, overlap: int, *, fits=None) -> tuple[int, int]:
     return best[1]
 
 
-def _sparse_grid(payload, full, overlap):
-    """Try fewer model calls when a synchronized IC reference fits the measured sparse-attention budget."""
+def _sparse_grid(payload, full, audio_t, overlap):
+    """Budget full still images or one synchronized video against the current AV window."""
     t, h, w = full
     layout = payload.get("layout")
+    signature = getattr(layout, "signature", ())
     refs = payload.get("refs") or ()
-    if (len(refs) != 1 or payload.get("keyframes") or h % 2 or w % 2
-            or tuple(getattr(layout, "signature", ())[1:4]) != full or not framed_like(refs[0], t, h, w)):
+    if (not refs or payload.get("keyframes") or h % 2 or w % 2
+            or len(signature) != 5 or signature[2:4] != (h, w)):
         return None
-    rh, rw = refs[0]["latent"].shape[-2:]
-    # Count the entire prompt and audio even when a tile can omit vision tokens.
-    fixed = layout.seq_len - t * (h * w + rh * rw) // 4
+    # H3 can retain the original layout across time windows for image-only prompts.
+    # Replace the target streams, keeping all prompt and static reference rows.
+    fixed = layout.seq_len - signature[1] * h * w // 4 + 2 * (audio_t - signature[4])
+    rh = rw = 0
+    if len(refs) == 1 and signature[1] == t and framed_like(refs[0], t, h, w):
+        rh, rw = refs[0]["latent"].shape[-2:]
+        fixed -= t * rh * rw // 4
+    elif not all(r.get("kind") == "image" for r in refs):
+        return None
     if fixed < 0:
+        return None
+    return _sparse_candidate(t, h, w, overlap, fixed, rh, rw)
+
+
+@lru_cache(maxsize=64)
+def _sparse_candidate(t, h, w, overlap, fixed, rh, rw):
+    """Cache only dimensions and token counts, never the input tensors."""
+    normal = auto_grid(h, w, overlap)
+    if normal == (1, 1):
         return None
 
     def fits(th, tw):
-        # A non-integral reference boundary can add one patch on each axis.
-        ref_y = min(rh // 2, math.ceil(th * rh / (2 * h)) + 1)
-        ref_x = min(rw // 2, math.ceil(tw * rw / (2 * w)) + 1)
-        rows = fixed + t * (th * tw // 4 + ref_y * ref_x)
+        rows = fixed + t * th * tw // 4
+        if rh:
+            # A non-integral reference video boundary can add one patch on each axis.
+            ref_y = min(rh // 2, math.ceil(th * rh / (2 * h)) + 1)
+            ref_x = min(rw // 2, math.ceil(tw * rw / (2 * w)) + 1)
+            rows += t * ref_y * ref_x
         return rows <= 64 * 1024 and th * tw <= 96 * 168
 
     candidate = auto_grid(h, w, overlap, fits=fits)
-    normal = auto_grid(h, w, overlap)
     return candidate if math.prod(candidate) < math.prod(normal) else None
 
 
@@ -594,10 +611,10 @@ def _prepare_guide_windows(executor, model, *args, **kwargs):
 
 def _tile_options(c, full, box):
     """Keep per-branch attention statistics tied to the same tile over successive steps."""
-    opts = c.get("transformer_options", {})
+    opts = {**c.get("transformer_options", {}), "arbor_h3_tile": box}
     ids = opts.get("uuids")
     if not ids:
-        return opts.copy()
+        return opts
     payload = c.get("minimax_payload") or {}
     origin = payload.get("arbor_guide_frame_offset")
     if origin is None:
@@ -716,14 +733,16 @@ def make_wrapper(tiles_y: int, tiles_x: int, overlap: int, feather: int, previou
             if unguided:
                 tile = out["minimax_payload"] = crop_payload(tile, (0, size[1], 0, size[2]), False)
                 keeps, places = keeps[len(keyframes):], places[len(keyframes):]
-            if not whole or any(k is not None for k in keeps):
-                # Masked guides can select different rows in every time window.
-                # In the usual reference-video pass, reuse CPU positions across steps.
+            # With static pictures a whole-frame window can still carry the full
+            # clip's layout. Cache its actual AV geometry just like a spatial tile.
+            signature = getattr(tile.get("layout"), "signature", None)
+            rebuild = not whole or (signature is not None and (signature[1], signature[4]) != (t, audio_t))
+            if rebuild or any(k is not None for k in keeps):
                 key = None
-                if not whole and not (guide_mask is not None and keyframes):
+                if rebuild and not (guide_mask is not None and keyframes):
                     key = _layout_key(box, full, audio_t, text.shape[1], text_rows, payload)
                     if key in layouts:
-                        tile["layout"] = layouts[key]
+                        out["minimax_payload"] = {**tile, "layout": layouts[key]}
                         return out
                 result = packed(tile, int(text.shape[1]), size, audio_t, keeps, places,
                                 coordinates=None if whole else (box, full, text_rows, refs))
@@ -749,7 +768,7 @@ def make_wrapper(tiles_y: int, tiles_x: int, overlap: int, feather: int, previou
         if shapes is None or len(shapes) < 2:
             return run(apply_model, x, t, c, args)
         if sparse_auto and tiles_x == tiles_y == 0:
-            faster = _sparse_grid(c.get("minimax_payload") or {}, tuple(shapes[0][-3:]), overlap)
+            faster = _sparse_grid(c.get("minimax_payload") or {}, tuple(shapes[0][-3:]), int(shapes[1][-1]), overlap)
             if faster is not None:
                 try:
                     return sample_tiles(apply_model, args, *faster)
@@ -773,13 +792,20 @@ def make_wrapper(tiles_y: int, tiles_x: int, overlap: int, feather: int, previou
         counts = [0, 0, 0, 0]  # guide tokens kept, of; text rows kept, of
 
         def report():
-            say((h, w, len(plan)), "%dx%d px, tiles: %d, up to %dx%d px%s%s", w * 16, h * 16, len(plan),
+            payload = c.get("minimax_payload")
+            refs = (payload.get("refs") or ()) if isinstance(payload, dict) else ()
+            images = sum(r.get("kind") == "image" for r in refs)
+            say((h, w, len(plan), images), "%dx%d px, tiles: %d, up to %dx%d px%s%s%s", w * 16, h * 16, len(plan),
                 max(b[3] - b[2] for b, _ in plan) * 16, max(b[1] - b[0] for b, _ in plan) * 16,
+                f", full reference images per tile: {images}" if images else "",
                 f", guide mask keeps {counts[0] / counts[1]:.0%} of the guide tokens" if counts[1] else "",
                 f", a tile keeps {counts[2] / counts[3]:.0%} of the text rows" if counts[3] else "")
 
         if len(plan) == 1:
             conds = tile_conds(c, plan[0][0], full, audio_t, counts)
+            if sparse_auto and c.get("transformer_options", {}).get("context_window") is not None:
+                # Even a whole-frame window needs its own sparse attention statistics.
+                conds["transformer_options"] = _tile_options(c, full, plan[0][0])
             report()
             return run(apply_model, x, t, {**c, **conds}, args)
 
@@ -834,13 +860,13 @@ class H3TiledRefine(IO.ComfyNode):
         return schema(
             "Arbor_H3TiledRefine", "Tiled Refine for MiniMax H3", CAT_SAMPLING,
             "Lower an H3 step's memory by sampling the video in overlapping spatial tiles, blended at every "
-            "step. Each tile keeps all frames in the current window. Guide frames, denoise masks and "
-            "a reference video of the same frame are cropped to each tile. For low-denoise refinement of an "
-            "existing video; 1x1 = off.",
+            "step. Each tile keeps all reference pictures and all frames in the current window. Guides, "
+            "denoise masks and synchronized video references are cropped to each tile. Connect the upscaled "
+            "AV latent to the sampler for low-denoise refinement. Set both axes to 1 to disable tiling.",
             [IO.Model.Input("model", tooltip="A MiniMax H3 model (after LoRAs and attention patches)"),
              IO.Int.Input("tiles_x", default=0, min=0, max=6,
-                          tooltip="Tiles across. Set both axes to 0 for automatic sizing. Short sparse-attention "
-                                  "reference passes can use fewer tiles."),
+                          tooltip="Tiles across. Set both axes to 0 for automatic sizing. Sparse attention can use "
+                                  "fewer tiles with reference pictures or one synchronized video."),
              IO.Int.Input("tiles_y", default=0, min=0, max=6, tooltip="Tiles down; 0 = auto"),
              IO.Int.Input("overlap", default=128, min=0, max=1024, step=32,
                           tooltip="Shared pixels. Blend across the actual overlap on the H3 patch grid. Start at 128."),
