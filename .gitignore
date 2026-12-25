@@ -21,3 +21,5 @@ __pycache__/
 !/tests/test_compare.py
 !/tests/test_compare.mjs
 !/tests/test_video_grid.py
+!/tests/test_mask_preview.py
+!/tests/test_mask_preview.mjs

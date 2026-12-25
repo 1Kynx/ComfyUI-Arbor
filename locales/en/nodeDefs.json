@@ -349,6 +349,38 @@
       }
     }
   },
+  "Arbor_MaskPreview": {
+    "display_name": "Mask Track Preview",
+    "description": "Preview a white mask over the full frame or follow it in a crop. The image output matches the preview.",
+    "inputs": {
+      "images": {
+        "name": "images",
+        "tooltip": "Connect an image or a batch of video frames in playback order."
+      },
+      "mask": {
+        "name": "mask",
+        "tooltip": "Connect one mask per frame or one mask for the whole clip. The mask can have a different resolution."
+      },
+      "opacity": {
+        "name": "opacity",
+        "tooltip": "White overlay strength from 0 to 1, default 0.5. At 0 the mask still guides the crop and the image stays clean."
+      },
+      "fps": {
+        "name": "frame rate",
+        "tooltip": "Playback speed for the MP4, default 24 fps. All input frames are kept."
+      },
+      "expand": {
+        "name": "expand",
+        "tooltip": "0 shows the full frame. Positive values follow the mask's typical aspect ratio. At 0.10 the target margin is 10% per side, where space permits. The mask itself stays unchanged."
+      }
+    },
+    "outputs": {
+      "0": {
+        "name": "images",
+        "tooltip": "One image per source frame, with the same crop and overlay as the preview, before video compression."
+      }
+    }
+  },
   "Arbor_LoadMedia": {
     "display_name": "Load Media",
     "description": "Pick pictures, videos and audio from anywhere on disk and group them into named branches — several Load Image nodes in one, using the system's own file dialog, with thumbnails. Files are used where they are; nothing is copied.",
