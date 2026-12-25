@@ -1711,7 +1711,7 @@
       },
       "context": {
         "name": "context",
-        "tooltip": "Maximum crop size relative to the region, default 2.5. A small region keeps the requested context. As it grows, the crop smoothly trims background to fit the redraw canvas while retaining the mask and its blend edge."
+        "tooltip": "Preferred crop size relative to the region (1.0–6.0, default 2.5). For a tight crop, set context to 1.0 and grow to 0. The crop can still include background to preserve the canvas aspect ratio, stabilize motion and fit the mask edges."
       },
       "max_size": {
         "name": "max_size",

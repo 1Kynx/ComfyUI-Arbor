@@ -2846,7 +2846,7 @@ class H3RegionRedraw(IO.ComfyNode):
              IO.Int.Input("refine_size", default=REFINE_SIZE, min=384, max=1536, step=32,
                           tooltip="Short edge in pixels for one region, rounded to the nearest multiple of 32. A crop shared by several "
                                   "regions can use a larger canvas to preserve detail."),
-             IO.Float.Input("context", default=CONTEXT, min=1.2, max=6.0, step=0.1,
+             IO.Float.Input("context", default=CONTEXT, min=1.0, max=6.0, step=0.1,
                              tooltip="Preferred surrounding context as a multiple of the region. The crop can expand "
                                      "to fit the grown contour and the sampling transition."),
              IO.Int.Input("max_size", default=480, min=16, max=2048, step=8,

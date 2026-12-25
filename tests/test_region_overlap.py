@@ -26,6 +26,18 @@ def crop_for(length, subject=0):
     return region.Crop([run], frames, dict.fromkeys(frames, box), (16, 16))
 
 
+def test_tight_context_preserves_existing_crop_sizes():
+    for node in (region.H3RegionRedraw, region.H3RegionRun):
+        context = next(i for i in node.define_schema().inputs if i.id == "context")
+        assert (context.min, context.max, context.step, context.default) == (1.0, 6.0, 0.1, 2.5)
+
+    subject = region.Run(dict.fromkeys(range(8), (200, 200, 300, 300)), subject=1)
+    # At 1.0 the only extra space is one source pixel per edge for blending.
+    for context, side in ((1.0, 102), (1.1, 110), (1.2, 120), (2.5, 250)):
+        _, positions, _ = region.crop_window([subject], 600, 900, size=768, context=context, grow=0, feather=0)
+        assert positions[0][2:] == (side, side)
+
+
 def test_subject_at_max_size_respects_shot_cuts():
     for node in (region.H3RegionRedraw, region.H3RegionRun):
         limit = next(i for i in node.define_schema().inputs if i.id == "max_size")
@@ -593,6 +605,7 @@ def test_transition_context_obeys_window_budget():
 
 
 if __name__ == "__main__":
+    test_tight_context_preserves_existing_crop_sizes()
     test_subject_at_max_size_respects_shot_cuts()
     test_window_schedule()
     test_same_frame_join()

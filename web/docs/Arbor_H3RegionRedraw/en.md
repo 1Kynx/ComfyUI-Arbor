@@ -35,7 +35,7 @@ Repair masked details in a finished video, including faces, hands and objects. Y
 - **refine_size** · *INT*  
   Short edge of the redraw canvas for one region, rounded to the nearest multiple of 32. The default is 480 pixels. A shared crop can use a larger canvas. The subject keeps its aspect ratio at frame edges.
 - **context** · *FLOAT*  
-  Maximum crop size relative to the region, default 2.5. A small region keeps the requested context. As it grows, the crop smoothly trims background to fit the redraw canvas while retaining the mask and its blend edge.
+  Preferred crop size relative to the region (1.0–6.0, default 2.5). For a tight crop, set context to 1.0 and grow to 0. The crop can still include background to preserve the canvas aspect ratio, stabilize motion and fit the mask edges.
 - **max_size** · *INT*  
   Long-edge limit for the bounding box of an ordinary or subject mask, in source pixels (16–2048, default 480). A track qualifies when its 10th percentile is at or below the limit. Eligible frames use the selected denoise strength, including for subjects with a reference picture.
 - **group_size** · *INT*  
