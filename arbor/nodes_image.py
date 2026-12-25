@@ -235,7 +235,7 @@ class VideoGrid(IO.ComfyNode):
             "video. Shorter clips hold their last frame until the longest one ends.",
             [tree_in("videos", tooltip="Video tree, or the plain videos of a batch run (with shape); "
                                        "an image batch counts as one clip"),
-             *_label_inputs("videos"), *_style_inputs(512),
+             *_label_inputs("videos"), *_style_inputs(0),
              IO.Float.Input("fps", default=0.0, min=0.0, max=240.0, step=1.0,
                             tooltip="Frame rate of the grid video; 0 = the highest rate among the clips"),
              IO.Combo.Input("audio", options=["none", "mix"], default="none",

@@ -38,15 +38,18 @@ class MaskPreviewTest(unittest.TestCase):
         output = MaskPreview.execute(images=images, mask=mask, **options)
         self.assertTrue(torch.equal(images, original))
         self.assertTrue(torch.equal(mask, selection))
-        result = output.result[0]
+        result, clip = output.result
         ui = output.ui if isinstance(output.ui, dict) else output.ui.as_dict()
         self.assertTrue(ui["animated"][0])
         ref, = ui["images"]
         self.assertEqual(ref["type"], "temp")
         path = self.root / "temp" / ref["subfolder"] / ref["filename"]
         self.assertTrue(path.resolve().is_relative_to(self.root / "temp"))
+        self.assertEqual(Path(clip.get_stream_source()), path)
         with av.open(str(path)) as video:
             stream = video.streams.video[0]
+            self.assertEqual(clip.get_dimensions(), (stream.width, stream.height))
+            self.assertFalse(video.streams.audio)
             self.assertAlmostEqual(float(stream.average_rate), options.get("fps", 24), places=3)
             frames = np.stack([f.to_ndarray(format="rgb24") for f in video.decode(stream)])
         self.assertEqual(len(frames), len(result))
@@ -65,8 +68,11 @@ class MaskPreviewTest(unittest.TestCase):
         self.assertFalse(any((self.root / "output").rglob("*.mp4")))
 
     def test_only_three_controls_and_no_persistent_video_for_legacy_inputs(self):
-        controls = [i.id for i in MaskPreview.define_schema().inputs]
+        schema = MaskPreview.define_schema()
+        controls = [i.id for i in schema.inputs]
         self.assertEqual(controls, ["images", "mask", "opacity", "fps", "expand"])
+        self.assertEqual([(o.display_name, o.get_io_type()) for o in schema.outputs],
+                         [("images", "IMAGE"), ("video", "VIDEO")])
         images = torch.zeros(4, 48, 96, 3)
         mask = torch.zeros(4, 48, 96)
         mask[:, :, :32] = 1

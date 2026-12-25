@@ -95,14 +95,15 @@ When a tree comes in with two or more top-level branches, a chip in the toolbar 
 
 node("Arbor_MaskPreview", en=dict(
     name="Mask Track Preview",
-    desc="Preview a white mask over the full frame or follow it in a crop. The image output matches the preview.",
+    desc="Preview a white mask over the full frame or follow it in a crop. Output the frames and the preview video.",
     inputs={
         "images": "Connect an image or a batch of video frames in playback order.",
         "mask": "Connect one mask per frame or one mask for the whole clip. The mask can have a different resolution.",
         "opacity": "White overlay strength from 0 to 1, default 0.5. At 0 the mask still guides the crop and the image stays clean.",
         "fps": ("frame rate", "Playback speed for the MP4, default 24 fps. All input frames are kept."),
         "expand": "0 shows the full frame. Positive values follow the mask's typical aspect ratio. At 0.10 the target margin is 10% per side, where space permits. The mask itself stays unchanged."},
-    outputs=["One image per source frame, with the same crop and overlay as the preview, before video compression."],
+    outputs=["One image per source frame, with the same crop and overlay as the preview, before video compression.",
+             "The silent preview MP4 at the selected frame rate. Connect it directly to Video Grid or Save Video."],
     doc="""## Check a tracked mask
 Connect the images from Get Video Components and the mask from SAM3 Track to Mask. Use the same frame rate as your video. Set **expand** to 0 to check the whole shot or try 0.10 to inspect the edges up close.
 
@@ -110,7 +111,7 @@ Connect the images from Get Video Components and the mask from SAM3 Track to Mas
 Set **opacity** to 0. The framing stays the same and the overlay disappears from both the video and the image output. Use the player to download the temporary MP4.
 
 ## Multiple objects
-SAM3 Track to Mask combines IDs such as `0,1` into one mask per frame. To get separate crops, supply a ComfyUI list of independent mask sequences. Each list item produces one image batch and one preview.
+SAM3 Track to Mask combines IDs such as `0,1` into one mask per frame. To get separate crops, supply a ComfyUI list of independent mask sequences. Each list item produces one image batch and one video.
 
 ## Framing
 Each frame gets one box around all selected objects. The preview uses Region Redraw's small-region filter and smoothing to follow the subject continuously across cuts. Filtering affects framing only. The overlay uses the original mask. Frames without detections use the previous selection as a guide, or the first visible selection at the beginning. An empty mask sequence shows the full frame.
@@ -120,14 +121,15 @@ The median box aspect ratio sets one shape for the clip. A tall bottle in a wide
 Cropped outputs use even dimensions for video encoding. Full-frame image outputs retain their original dimensions. Only the MP4 repeats the last row or column if needed.
 """), zh=dict(
     name="蒙版跟踪预览",
-    desc="在原画面上叠加白色蒙版，或跟随选区局部取景。图像输出与预览视频使用相同的取景和叠加效果。",
+    desc="在原画面上叠加白色蒙版，或跟随选区局部取景。输出图像序列和对应的预览视频。",
     inputs={
         "images": ("图像", "单张图像或按播放顺序排列的视频帧。"),
         "mask": ("蒙版", "每帧一张蒙版，也可整段共用一张。允许蒙版与图像分辨率不同。"),
         "opacity": ("不透明度", "白色蒙版的叠加强度，范围 0–1，默认 0.5。设为 0 后隐藏叠色，仍按蒙版取景，输出干净画面。"),
         "fps": ("帧率", "预览视频的播放帧率，默认 24。保留所有输入帧。"),
         "expand": ("外扩", "0 显示整帧，正值按蒙版的典型宽高比取景。设为 0.10 时，尽量在左右各留出选区宽度的 10%，上下各留出高度的 10%。蒙版轮廓保持不变。")},
-    outputs=[("图像", "与预览取景及叠色一致的图像序列，保留每帧视频压缩前的画面。")],
+    outputs=[("图像", "与预览取景及叠色一致的图像序列，保留每帧视频压缩前的画面。"),
+             ("视频", "按设定帧率生成的无声预览 MP4，可直接连接「视频网格」或「保存视频」。")],
     doc="""## 检查跟踪效果
 把「获取视频组件」的图像和「SAM3 跟踪转蒙版」的蒙版分别接入，帧率设为原视频帧率。将 **外扩** 设为 0 可检查全画面，设为 0.10 可近看选区边缘。
 
@@ -135,7 +137,7 @@ Cropped outputs use even dimensions for video encoding. Full-frame image outputs
 将 **不透明度** 设为 0，取景保持不变，预览和图像输出都会隐藏白色蒙版。预览只写入临时目录，可在播放器中下载 MP4。
 
 ## 多个物体
-在「SAM3 跟踪转蒙版」中填写 `0,1` 时，两个物体会合成每帧一张蒙版，共用一个裁框。要分别取景，可传入由多段独立蒙版序列组成的 ComfyUI 列表。每项输出一批图像和一段预览。
+在「SAM3 跟踪转蒙版」中填写 `0,1` 时，两个物体会合成每帧一张蒙版，共用一个裁框。要分别取景，可传入由多段独立蒙版序列组成的 ComfyUI 列表。每项输出一批图像和一段视频。
 
 ## 取景规则
 同一帧的多个物体共用一个裁框。预览沿用局部重绘的小区域过滤和裁框平滑算法，整段连续跟随，不做分镜检测。过滤散点只影响取景，白色叠加仍使用原蒙版。漏检帧照常保留，取景参考上一次有效的蒙版位置。开头没有蒙版时参考首次出现的位置，整段蒙版全空时显示完整原片。
@@ -399,7 +401,7 @@ node("Arbor_VideoGrid", en=dict(
             "row_labels": "One label per row — a list, or a tree with one branch per row. Not needed when the tree or shape names its rows.",
             "col_labels": "One label per column — overrides the labels taken from shape.",
             "fit": "How clips of different sizes fill a cell: fit (whole clip, bars around) · fill (covers the cell, edges cut) · original (no scaling) · stretch (fills the cell, distorted).",
-            "cell_size": "Longest side of a cell in pixels; 0 = the largest clip's size. Keep it modest — the grid video is width × height of all cells.",
+            "cell_size": "The default of 0 uses the maximum input width and maximum input height for each cell. Set a positive value to specify the longer side in pixels.",
             "gap": "Space between cells and around the grid, in pixels.",
             "font_size": "Label font size. Chinese labels render with a CJK font when one is installed.",
             "theme": "Light or dark background.",
@@ -437,7 +439,7 @@ node("Arbor_VideoGrid", en=dict(
             "row_labels": ("行标签", "每行一个标签——列表，或每行一个分支的数据树。数据树或结构自带行名时不用接。"),
             "col_labels": ("列标签", "每列一个标签——会覆盖从结构得到的列标签。"),
             "fit": ("适配", "不同尺寸的视频如何填充格子：fit 完整显示（四周留白）· fill 铺满格子（裁掉多出的边缘）· original 原尺寸 · stretch 拉伸铺满（会变形）。"),
-            "cell_size": ("格子尺寸", "格子长边像素；0 = 最大视频的尺寸。别设太大——网格视频的尺寸是所有格子加起来。"),
+            "cell_size": ("格子尺寸", "默认值为 0，每个格子的宽和高分别取输入视频的最大宽度和最大高度。设为正数可指定格子的长边像素数。"),
             "gap": ("间距", "格子之间以及四周的留白像素。"),
             "font_size": ("字号", "标签字号。系统装有中日韩字体时，中文标签会正常显示。"),
             "theme": ("主题", "浅色或深色背景。"),

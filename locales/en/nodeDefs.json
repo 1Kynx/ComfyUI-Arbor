@@ -175,7 +175,7 @@
       },
       "cell_size": {
         "name": "cell_size",
-        "tooltip": "Longest side of a cell in pixels; 0 = the largest clip's size. Keep it modest — the grid video is width × height of all cells."
+        "tooltip": "The default of 0 uses the maximum input width and maximum input height for each cell. Set a positive value to specify the longer side in pixels."
       },
       "gap": {
         "name": "gap",
@@ -351,7 +351,7 @@
   },
   "Arbor_MaskPreview": {
     "display_name": "Mask Track Preview",
-    "description": "Preview a white mask over the full frame or follow it in a crop. The image output matches the preview.",
+    "description": "Preview a white mask over the full frame or follow it in a crop. Output the frames and the preview video.",
     "inputs": {
       "images": {
         "name": "images",
@@ -378,6 +378,10 @@
       "0": {
         "name": "images",
         "tooltip": "One image per source frame, with the same crop and overlay as the preview, before video compression."
+      },
+      "1": {
+        "name": "video",
+        "tooltip": "The silent preview MP4 at the selected frame rate. Connect it directly to Video Grid or Save Video."
       }
     }
   },

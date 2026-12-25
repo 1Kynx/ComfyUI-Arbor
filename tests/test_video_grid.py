@@ -15,8 +15,20 @@ import torch
 from comfy.cli_args import args
 
 args.cpu = True
+import folder_paths
 from comfy_api.latest import InputImpl, Types
 from arbor import media, nodes_image
+
+
+def test_video_grid_cell_size():
+    cell = next(i for i in nodes_image.VideoGrid.define_schema().inputs if i.id == "cell_size")
+    assert cell.default == 0
+    clips = [torch.zeros(2, 24, 64, 3), torch.ones(2, 48, 32, 3)]
+    with tempfile.TemporaryDirectory() as tmp, patch.object(folder_paths, "get_temp_directory", return_value=tmp):
+        # With no gap, the two cells use the widest and tallest inputs. A saved 512 still sets the long side.
+        for size, expected in [(cell.default, (128, 48)), (512, (1024, 384))]:
+            grid, = nodes_image.VideoGrid.execute(clips, "fit", size, 0, 8, "dark", False, 24, "none").result
+            assert grid.get_dimensions() == expected
 
 
 def test_video_grid():
@@ -44,5 +56,6 @@ def test_video_grid():
 
 
 if __name__ == "__main__":
+    test_video_grid_cell_size()
     test_video_grid()
     print("video grid streaming: OK")

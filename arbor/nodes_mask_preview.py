@@ -118,7 +118,8 @@ class MaskPreview(IO.ComfyNode):
              IO.Float.Input("expand", default=0.0, min=0.0, max=3.0, step=0.01,
                             tooltip="0 shows the full frame. Positive values follow the mask's typical aspect "
                                     "ratio. 0.10 requests a 10% margin per side, where space permits.")],
-            [IO.Image.Output(display_name="images", tooltip="The preview frames before video compression.")],
+            [IO.Image.Output(display_name="images", tooltip="The preview frames before video compression."),
+             IO.Video.Output(display_name="video", tooltip="The silent preview MP4 at the selected frame rate.")],
             ["mask preview", "mask overlay", "track preview", "crop to mask", "SAM3"],
             input_list=False, is_output_node=True)
 
@@ -126,6 +127,7 @@ class MaskPreview(IO.ComfyNode):
     def execute(cls, images, mask, opacity=0.5, fps=24.0, expand=0.0, **_legacy_inputs):
         from comfy import model_management as mm
         from comfy.utils import ProgressBar
+        from comfy_api.latest import InputImpl
 
         if images.ndim != 4 or images.shape[-1] < 3 or not images.numel():
             raise ValueError("Mask Track Preview needs a nonempty RGB image batch.")
@@ -173,7 +175,7 @@ class MaskPreview(IO.ComfyNode):
         except BaseException:
             Path(path).unlink(missing_ok=True)
             raise
-        return IO.NodeOutput(output, ui={"images": [ref], "animated": [True]})
+        return IO.NodeOutput(output, InputImpl.VideoFromFile(path), ui={"images": [ref], "animated": [True]})
 
 
 NODES = [MaskPreview]

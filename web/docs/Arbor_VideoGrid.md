@@ -17,7 +17,7 @@ Image Grid for video: each branch is a row, each clip a column, all playing in s
 - **fit** · *COMBO (fit · fill · original · stretch)*  
   How clips of different sizes fill a cell: fit (whole clip, bars around) · fill (covers the cell, edges cut) · original (no scaling) · stretch (fills the cell, distorted).
 - **cell_size** · *INT*  
-  Longest side of a cell in pixels; 0 = the largest clip's size. Keep it modest — the grid video is width × height of all cells.
+  The default of 0 uses the maximum input width and maximum input height for each cell. Set a positive value to specify the longer side in pixels.
 - **gap** · *INT*  
   Space between cells and around the grid, in pixels.
 - **font_size** · *INT*  
