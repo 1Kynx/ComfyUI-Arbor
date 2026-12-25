@@ -2849,7 +2849,7 @@ class H3RegionRedraw(IO.ComfyNode):
              IO.Float.Input("context", default=CONTEXT, min=1.2, max=6.0, step=0.1,
                              tooltip="Preferred surrounding context as a multiple of the region. The crop can expand "
                                      "to fit the grown contour and the sampling transition."),
-             IO.Int.Input("max_size", default=480, min=16, max=1024, step=8,
+             IO.Int.Input("max_size", default=480, min=16, max=2048, step=8,
                           tooltip="Maximum tracked long edge in source pixels for both region and subject masks, "
                                   "including subjects with reference images. A short transition can extend past this limit."),
              IO.Int.Input("group_size", default=GROUP_SIZE, min=0, max=2048, step=32,

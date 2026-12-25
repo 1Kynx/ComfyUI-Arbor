@@ -37,7 +37,7 @@ Repair masked details in a finished video, including faces, hands and objects. Y
 - **context** · *FLOAT*  
   Maximum crop size relative to the region, default 2.5. A small region keeps the requested context. As it grows, the crop smoothly trims background to fit the redraw canvas while retaining the mask and its blend edge.
 - **max_size** · *INT*  
-  Long-edge limit in source pixels for both ordinary and subject masks, default 480. A track qualifies when its 10th percentile is at or below the limit. Eligible frames use the selected denoise strength, including for subjects with a reference picture.
+  Long-edge limit for the bounding box of an ordinary or subject mask, in source pixels (16–2048, default 480). A track qualifies when its 10th percentile is at or below the limit. Eligible frames use the selected denoise strength, including for subjects with a reference picture.
 - **group_size** · *INT*  
   At the default 0, H3 samples each crop window independently. A positive value limits the width and height of a shared crop in source pixels. Nearby regions can share a canvas of up to 1536 pixels, and compatible crop windows can share a sampling pass.
 - **min_frames** · *INT, optional*  
@@ -126,6 +126,8 @@ Write in English, as the guide does. Text that shows on screen goes in double qu
 In `mask` mode, sampling feather extends inward when `grow` is 0 and its Gaussian transition can extend across the grown outline when `grow` is positive, while paste feather always extends inward. With both widths at 0, the hard sampling mask selects whole latent cells and resampling the paste mask at fractional source coordinates can still give edge pixels partial opacity.
 
 With adaptive context, a distant face can use the full requested surroundings. The node compares the largest requested crop height with the 10th percentile across the track. If the largest exceeds it by more than 35%, the crop changes size smoothly, including when a long close-up follows a wide view. When a single region needs less than 2× enlargement, a context value above 1.5 gradually tightens toward a closer view. The crop centre has room to stay still as the mask edge moves. If the region and its blend edge already exceed the canvas, the crop keeps their visible extent and scales it to fit. The maximum-size filter measures the long edge of each source mask.
+
+Arbor detects cuts in the source video and starts a new track at each cut, even when the SAM ID stays the same. The ComfyUI log lists the first frame of each shot under `shots start at`, counting from 0.
 
 A continuous region within one shot stays in a single sampling window for up to 362 frames (about 15 seconds at 24 fps). For longer tracks, where H3's padding permits, adjoining windows share 2 or 4 real frames without adding sampling steps. Arbor aligns and blends the two predictions for each shared frame. The output duration stays the same.
 

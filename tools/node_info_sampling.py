@@ -223,7 +223,7 @@ node("Arbor_H3RegionRedraw", en=dict(
             "seed": "Noise seed, fixed at 0 by default. Each crop adds an offset based on its processing order. When several crops share a sampling pass, it uses the first crop's seed.",
             "refine_size": "Short edge of the redraw canvas for one region, rounded to the nearest multiple of 32. The default is 480 pixels. A shared crop can use a larger canvas. The subject keeps its aspect ratio at frame edges.",
             "context": "Maximum crop size relative to the region, default 2.5. A small region keeps the requested context. As it grows, the crop smoothly trims background to fit the redraw canvas while retaining the mask and its blend edge.",
-            "max_size": "Long-edge limit in source pixels for both ordinary and subject masks, default 480. A track qualifies when its 10th percentile is at or below the limit. Eligible frames use the selected denoise strength, including for subjects with a reference picture.",
+            "max_size": "Long-edge limit for the bounding box of an ordinary or subject mask, in source pixels (16–2048, default 480). A track qualifies when its 10th percentile is at or below the limit. Eligible frames use the selected denoise strength, including for subjects with a reference picture.",
             "group_size": "At the default 0, H3 samples each crop window independently. A positive value limits the width and height of a shared crop in source pixels. Nearby regions can share a canvas of up to 1536 pixels, and compatible crop windows can share a sampling pass.",
             "min_frames": "Skip sections with this many tracked frames or fewer after size filtering and its transition. Each region is counted separately before crops are grouped or split into sampling windows. Missing detections do not count. The range is 0–362 frames. The default of 5 skips sections of 1–5 frames. Set 0 to disable the length filter.",
             "paste": "`mask` follows the selection on each source frame. With zero mask growth, feathering stays inside the selection and an empty frame gets no repair. `bbox` uses a steady rectangle around the region.",
@@ -297,6 +297,8 @@ Write in English, as the guide does. Text that shows on screen goes in double qu
 In `mask` mode, sampling feather extends inward when `grow` is 0 and its Gaussian transition can extend across the grown outline when `grow` is positive, while paste feather always extends inward. With both widths at 0, the hard sampling mask selects whole latent cells and resampling the paste mask at fractional source coordinates can still give edge pixels partial opacity.
 
 With adaptive context, a distant face can use the full requested surroundings. The node compares the largest requested crop height with the 10th percentile across the track. If the largest exceeds it by more than 35%, the crop changes size smoothly, including when a long close-up follows a wide view. When a single region needs less than 2× enlargement, a context value above 1.5 gradually tightens toward a closer view. The crop centre has room to stay still as the mask edge moves. If the region and its blend edge already exceed the canvas, the crop keeps their visible extent and scales it to fit. The maximum-size filter measures the long edge of each source mask.
+
+Arbor detects cuts in the source video and starts a new track at each cut, even when the SAM ID stays the same. The ComfyUI log lists the first frame of each shot under `shots start at`, counting from 0.
 
 A continuous region within one shot stays in a single sampling window for up to 362 frames (about 15 seconds at 24 fps). For longer tracks, where H3's padding permits, adjoining windows share 2 or 4 real frames without adding sampling steps. Arbor aligns and blends the two predictions for each shared frame. The output duration stays the same.
 
@@ -373,7 +375,7 @@ What is redrawn is drawn anew, not recovered. It can change between seeds.
             "seed": ("种子", "噪声种子，默认固定为 0。每个裁切区域按处理顺序加上偏移。多个裁片一起采样时使用第一个裁片的种子。"),
             "refine_size": ("精修尺寸", "单个区域重绘时的画布短边，取最接近的 32 的倍数，默认 480 像素。合并区域时可使用更大的画布。主体靠近画面边缘时也保持原有比例。"),
             "context": ("参考范围", "裁框相对区域的最大取景倍数，默认 2.5。远景保留所设范围；主体变大时平滑收紧周围背景，优先保留原片细节、蒙版与贴回边缘。"),
-            "max_size": ("最大尺寸", "普通蒙版与主体蒙版共用的区域框长边上限，按原片像素计算，默认 480。轨迹长边的第 10 百分位小于或等于上限时入选，尺寸合格的帧按设定的降噪强度修复。接参考图的主体同样适用。"),
+            "max_size": ("最大尺寸", "普通蒙版与主体蒙版共用的区域框长边上限，按原片像素计算，范围 16–2048，默认 480。轨迹长边的第 10 百分位小于或等于上限时入选，尺寸合格的帧按设定的降噪强度修复。接参考图的主体同样适用。"),
             "group_size": ("合并尺寸", "默认 0，H3 对每个裁片的每个时间窗口单独采样。设为正值时，该值限制共用裁切框在原视频中的宽高（像素）。相邻区域可共用最大 1536 像素的画布，条件兼容的裁片也可拼成一段视频一起采样。"),
             "min_frames": ("最小帧数", "尺寸筛选和时间过渡后，逐个区域统计片段中有检测的帧数。帧数小于或等于此值时跳过采样。可设为 0–362 帧，默认 5，跳过 1–5 帧的片段。设为 0 可关闭帧数过滤。区域合并、采样分窗和补帧均不增加计数。"),
             "paste": ("贴回方式", "`mask` 逐帧跟随选区。外扩为 0 时，羽化和回贴都限于当帧选区，空蒙版帧保留原画面。`bbox` 使用包住该区域的稳定矩形。"),
@@ -447,6 +449,8 @@ non_diegetic_music: N/A
 在 `mask` 模式下，外扩为 0 时采样羽化向内过渡，外扩大于 0 时采样的高斯过渡可以跨过外扩边界，贴回羽化始终向内过渡。两项羽化都为 0 时，硬边采样以潜空间单元为单位，贴回蒙版按原片的亚像素坐标重采样，个别边缘像素仍可能只有部分不透明度。
 
 远景小脸可以使用设定的完整参考范围。节点比较整条轨迹所需裁框高度的最大值与第 10 百分位。最大值高出 35% 以上时，取景随时间平滑缩放，能兼顾前段远景和持续较久的近景。单个区域的参考范围大于 1.5 时，如果原裁框放大到画布所需的倍率降到 2 倍以下，取景便逐渐收紧。蒙版边缘轻微移动时，裁框中心可在容纳完整贴回边缘的范围内保持稳定。如果主体及其贴回边缘已经超过画布，则保留其可见范围并缩放。最大尺寸按每块原片蒙版的长边筛选。
+
+Arbor 根据原视频画面检测切镜。即使 SAM ID 保持不变，切镜后也会重新跟踪。ComfyUI 日志中的 `shots start at` 列出每个镜头的起始帧，帧号从 0 开始。
 
 同一镜头内连续修复的区域，最多可在一个采样窗口中处理 362 帧（按 24 fps 约为 15 秒）。更长的轨迹会拆窗。当 H3 补帧空间足够时，相邻窗口共用 2 帧或 4 帧真实画面，分别对齐同一帧的两份结果再融合。采样步数和输出时长保持不变。
 

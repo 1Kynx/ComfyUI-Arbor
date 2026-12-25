@@ -26,6 +26,18 @@ def crop_for(length, subject=0):
     return region.Crop([run], frames, dict.fromkeys(frames, box), (16, 16))
 
 
+def test_subject_at_max_size_respects_shot_cuts():
+    for node in (region.H3RegionRedraw, region.H3RegionRun):
+        limit = next(i for i in node.define_schema().inputs if i.id == "max_size")
+        assert (limit.min, limit.max, limit.step, limit.default) == (16, 2048, 8, 480)
+
+    # A continuous mask spans the full 2048-pixel source width in every shot.
+    mask = torch.ones(30, 32, 64)
+    for shots, expected in (([0], [(0, 29)]), ([0, 10, 20], [(0, 9), (10, 19), (20, 29)])):
+        chosen, _, _ = region.select_regions({1: mask}, None, 1024, 2048, shots, max_size=2048)
+        assert [(r.first, r.last) for r in chosen] == expected
+
+
 def test_window_schedule():
     limit = region.MAX_FRAMES
     for length in (1, 242, 243, 244, 293, 294, limit + 1, 2 * limit - 1, 2 * limit, 2 * limit + 1, 2048):
@@ -581,6 +593,7 @@ def test_transition_context_obeys_window_budget():
 
 
 if __name__ == "__main__":
+    test_subject_at_max_size_respects_shot_cuts()
     test_window_schedule()
     test_same_frame_join()
     test_later_crop_reads_source()

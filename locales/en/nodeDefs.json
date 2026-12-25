@@ -1715,7 +1715,7 @@
       },
       "max_size": {
         "name": "max_size",
-        "tooltip": "Long-edge limit in source pixels for both ordinary and subject masks, default 480. A track qualifies when its 10th percentile is at or below the limit. Eligible frames use the selected denoise strength, including for subjects with a reference picture."
+        "tooltip": "Long-edge limit for the bounding box of an ordinary or subject mask, in source pixels (16–2048, default 480). A track qualifies when its 10th percentile is at or below the limit. Eligible frames use the selected denoise strength, including for subjects with a reference picture."
       },
       "group_size": {
         "name": "group_size",
