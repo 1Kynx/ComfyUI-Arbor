@@ -130,6 +130,16 @@ const legacy = denoiseFirst.configure({
 assert.deepEqual([...legacy.widgets_values], ["p", 11, "fixed", .30, 768, 2.5, 480, 0, 5, "mask", .12, .03, 8, .05]);
 console.log("Linked and independent image feather settings survive positional and named saves.");
 
+const ref = new MockRedraw();
+ref.widgets = [...newFrames, "image_feather"].map(makeWidget);
+const previous = newFrames.map(k => configured[k]).concat(.01);
+for (const mode of ["original", "2 MP", "max"]) {
+  const data = ref.configure({outputs, properties: {arbor_min_frames_after_group_size: true},
+    widgets_values: [...previous, mode], widgets_values_named: {reference_size: mode}});
+  assert.deepEqual([...data.widgets_values], previous);
+  assert.deepEqual({...data.widgets_values_named}, {});
+}
+
 const fresh = new MockRedraw();
 fresh.comfyClass = "Arbor_H3RegionRedraw";
 fresh.properties = {};

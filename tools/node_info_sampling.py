@@ -215,7 +215,7 @@ node("Arbor_H3RegionRedraw", en=dict(
             "audio_vae": ("audio VAE", "Connect the MiniMax H3 audio VAE for raw AUDIO. A pre-encoded H3 latent needs no audio VAE."),
             "masks": "One mask per frame. To repair several tracked objects separately, connect the native SAM3 Track to Mask output here, enter their IDs (e.g. `5,9`) in its `object_indices`, and set group size to 0. Subject masks take precedence where they overlap.",
             "subject_masks": "One mask per subject. Each is filtered by max_size and redrawn separately using the reference of the same number, or the prompt when no reference is connected. Subject masks take precedence over ordinary masks.",
-            "subject_references": "H3 encodes each picture with its native `max` reference size for the matching subject. The node passes your prompt as written. Use `<Picture 1>` to describe how the subject should use that picture. Larger references can increase sampling time.",
+            "subject_references": "Use `<Picture 1>` for the matching subject. Before H3 encoding, Lanczos enlarges small pictures proportionally until the short edge reaches `refine_size` or the long edge reaches twice that size. Dimensions align to 32 pixels. Larger pictures keep H3’s native sizing. Motion references are unchanged.",
             "sampler": "From KSamplerSelect, as on a custom sampler. Tested with `lcm`.",
             "sigmas": "Connect an upstream schedule. The hand repair used the full six-step Pika schedule in Manual Sigmas: `1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0`.",
             "denoise": "For face or hand repair, the default 0.50 uses the last three steps of a six-step Pika schedule (`0.8, 0.571429, 0.333333, 0`). For person or object replacement, set 1.0 to use the full connected schedule. A reference image uses the strength you set. Set 0 to skip the redraw.",
@@ -367,7 +367,7 @@ What is redrawn is drawn anew, not recovered. It can change between seeds.
             "audio_vae": ("音频 VAE", "输入音频（AUDIO）时接 MiniMax H3 音频 VAE。已编码的 H3 潜空间无需再接。"),
             "masks": ("蒙版", "按提示词重画的部分，每帧一张蒙版。要分开修复多个跟踪对象，把原生 SAM3 Track to Mask 的输出直接接到这里，在它的 `object_indices` 填入编号（如 `5,9`），并将合并尺寸设为 0。与主体蒙版重叠的部分优先按主体处理。"),
             "subject_masks": ("主体蒙版", "每个主体一张蒙版，按最大尺寸筛选后单独重画。接参考图时按编号配对，未接时使用提示词。与普通蒙版相交时，主体蒙版优先。"),
-            "subject_references": ("主体参考图", "H3 按原生 `max` 参考尺寸编码此图，用于编号相同的主体。节点原样传入你写的提示词，可以用 `<Picture 1>` 指定要参考的特征。大参考图可能增加采样耗时。"),
+            "subject_references": ("主体参考图", "在提示词中用 `<Picture 1>` 指定同编号主体的参考特征。编码前用 Lanczos 等比放大小图，短边达到精修尺寸或长边达到精修尺寸的两倍即停止，宽高对齐到 32 的倍数。较大的图沿用 H3 原生尺寸处理。动作参考视频不受影响。"),
             "sampler": ("采样器", "接 KSamplerSelect，和自定义采样器一样。测试用的是 `lcm`。"),
             "sigmas": ("Sigmas", "接上游的采样调度。手部修复测试在 Manual Sigmas 中填入完整 Pika 六步序列 `1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0`。"),
             "denoise": ("降噪", "修脸、修手用默认 0.50，接完整 Pika 六步时取后三步（`0.8, 0.571429, 0.333333, 0`）。替换人物或物体时设为 1.0，使用接入的全部步数。主体参考图沿用你设置的降噪值。设为 0 跳过重绘。"),
@@ -495,7 +495,7 @@ ComfyUI 原生“创建视频”和普通 8 位预览可以直接连接。用 Vi
 
 单个蒙版外扩碰到画面内部的裁框边缘时，节点会在跟踪框外可用的背景范围内，向裁框边缘逐渐降低采样强度，让模型在生成时参考该处的原片。
 
-接上主体蒙版和主体参考图、降噪设为 1，在提示词中写 `<Video 1>`，就能让 H3 参考原动作。用 `<Picture 1>` 指定人物外观，用 `<Video 1>` 指定双手的动作、时机和取景。节点给每个采样窗口裁取对应的原片帧，按比例缩小、补边至不超过 256 × 256，再与 `max` 分辨率的参考图一起送入同一轮采样。
+接上主体蒙版和主体参考图、降噪设为 1，在提示词中写 `<Video 1>`，就能让 H3 参考原动作。用 `<Picture 1>` 指定人物外观，用 `<Video 1>` 指定双手的动作、时机和取景。节点给每个采样窗口裁取对应的原片帧，按比例缩小、补边至不超过 256 × 256，再与主体参考图一起送入同一轮采样。
 
 提示词写什么保持不变，不要写地点：写了地点之后，每个镜头（包括特写）都会画成那个地点。"in place of the person in this shot, with the same pose, framing and light" 这样的写法有效。人物不该走动时加上 "stands still"：否则新人物可能走出蒙版，在边缘被切掉。只接要替换的那一个对象：用 SAM3 Track to Mask 的 `object_indices` 选定，因为 SAM3 提示词里的 `:1` 这类限制仍会跟踪到别的对象。倒影是单独的对象，不会跟着改变。特写会比较软，因为比 `精修尺寸` 大的裁切框是缩小后重画的。
 

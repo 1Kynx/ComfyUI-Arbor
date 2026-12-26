@@ -17,7 +17,7 @@ Repair masked details in a finished video, including faces, hands and objects. Y
 - **subject_masks** · *MASK × N, optional, grows as you connect*  
   One mask per subject. Each is filtered by max_size and redrawn separately using the reference of the same number, or the prompt when no reference is connected. Subject masks take precedence over ordinary masks.
 - **subject_references** · *IMAGE × N, optional, grows as you connect*  
-  H3 encodes each picture with its native `max` reference size for the matching subject. The node passes your prompt as written. Use `<Picture 1>` to describe how the subject should use that picture. Larger references can increase sampling time.
+  Use `<Picture 1>` for the matching subject. Before H3 encoding, Lanczos enlarges small pictures proportionally until the short edge reaches `refine_size` or the long edge reaches twice that size. Dimensions align to 32 pixels. Larger pictures keep H3’s native sizing. Motion references are unchanged.
 - **audio** · *AUDIO / LATENT, optional*  
   Optional soundtrack starting at frame 0, or a MiniMax H3 audio or AV latent. All regions use the same timeline at 24 fps. Leave disconnected for silent sampling.
 - **audio VAE** `audio_vae` · *VAE, optional*  

@@ -1,6 +1,6 @@
 import { app } from "../../scripts/app.js";
 
-const removedWidgets = new Set(["compare", "motion_inbetweens", "subject_align"]);
+const removedWidgets = new Set(["compare", "motion_inbetweens", "subject_align", "reference_size"]);
 const cropWidgets = ["refine_size", "context", "max_size", "group_size", "paste", "grow", "feather"];
 
 function moveReportLast(graph) {
@@ -50,7 +50,7 @@ function restoreWidgets(data, widgets) {
       order.splice(order.indexOf(newOrder ? "paste" : "max_size"), 0, "min_frames");
     }
     // A boolean at this position is a removed alignment switch.
-    if (values.length === order.length + 1 && typeof values.at(-1) === "number") order.push("image_feather");
+    if (typeof values[order.length] === "number") order.push("image_feather");
   }
   const saved = Object.fromEntries(order.slice(0, values.length).map((name, i) => [name, values[i]]));
   Object.assign(saved, named);
