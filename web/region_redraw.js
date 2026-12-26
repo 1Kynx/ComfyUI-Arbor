@@ -39,6 +39,12 @@ function restoreWidgets(data, widgets) {
     : ["prompt", "seed", "control_after_generate", "denoise", ...cropWidgets, "temporal_blend"];
   const controlIndex = order.indexOf("control_after_generate");
   if (typeof values[controlIndex] !== "string") order.splice(controlIndex, 1);
+  // In a current positional save the first crop value is refine_size (>=384).
+  // An old linked denoise may have left a null placeholder before that size.
+  const index = order.indexOf("denoise");
+  if (!denoiseFirst && (values[index] > 1 || (values[index] == null && !(values[index + 1] >= 384)))) {
+    order.splice(index, 1);
+  }
   // Some compact workflow exports omit outputs as well as input sockets.
   if (data.outputs?.[1]?.name === "original_clips" || (!data.outputs?.length && !denoiseFirst)) {
     const minPort = data.inputs?.findIndex(i => i.name === "min_frames") ?? -1;
@@ -54,8 +60,27 @@ function restoreWidgets(data, widgets) {
   }
   const saved = Object.fromEntries(order.slice(0, values.length).map((name, i) => [name, values[i]]));
   Object.assign(saved, named);
+  delete named.denoise;
   if (data.widgets_values_named) data.widgets_values_named = named;
   data.widgets_values = widgets.filter(w => w.serialize !== false).map(w => saved[w.name] ?? w.value);
+  return saved.denoise ?? data.properties?.arbor_legacy_denoise;
+}
+
+function restoreLegacyDenoise(node, value) {
+  // Persist the old fraction as a property, outside the positional controls.
+  // The hidden widget only supplies API prompts. Comfy gives a live link priority.
+  const previous = node.widgets.find(w => w.name === "denoise" && w.serialize === false);
+  if (value == null || Number(value) === 1) {
+    if (previous) node.removeWidget(previous);
+    delete node.properties.arbor_legacy_denoise;
+    return;
+  }
+  node.properties.arbor_legacy_denoise = value;
+  if (previous) previous.value = value;
+  else node.addCustomWidget({
+    name: "denoise", type: "hidden", hidden: true, value,
+    serialize: false, options: { serialize: true }, computeSize: () => [0, -4],
+  });
 }
 
 app.registerExtension({
@@ -75,14 +100,16 @@ app.registerExtension({
       data = { ...data };
       if (data.inputs) {
         data.inputs = data.inputs.filter(input => {
+          if (input.name === "denoise") return input.link != null;
           if (!removedWidgets.has(input.name)) return true;
           const link = input.link == null ? null : this.graph?.getLink(input.link);
           if (link && link.target_id === this.id) this.graph.removeLink(link.id);
           return false;
-        });
+        }).map(input => input.name === "denoise" ? { ...input, type: "FLOAT", widget: undefined } : input);
       }
-      restoreWidgets(data, this.widgets);
+      const denoise = restoreWidgets(data, this.widgets);
       const result = configure.call(this, data, ...args);
+      restoreLegacyDenoise(this, denoise);
       // Older workflows could save a frame threshold above the current upper limit.
       const frames = this.widgets.find(w => w.name === "min_frames");
       if (frames && frames.value > frames.options?.max) frames.value = frames.options.max;

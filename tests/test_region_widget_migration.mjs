@@ -11,12 +11,18 @@ runInNewContext(source.replace(/^import .*?;\r?\n/, ""), {
 class MockRedraw {
   id = 13;
   widgets = [];
+  properties = {};
   removed = [];
   graph = {
     getLink: (id) => id === 5 ? { id, target_id: this.id } : null,
     removeLink: (id) => this.removed.push(id),
   };
-  configure(value) { return value; }
+  configure(value) {
+    Object.assign(this.properties, value.properties);
+    return value;
+  }
+  addCustomWidget(widget) { this.widgets.push(widget); }
+  removeWidget(widget) { this.widgets.splice(this.widgets.indexOf(widget), 1); }
 }
 const nodeData = { name: "Arbor_H3RegionRedraw" };
 extension.beforeRegisterNodeDef(MockRedraw, nodeData);
@@ -28,16 +34,18 @@ const noFrames = ["prompt", "seed", "control_after_generate", "denoise", "refine
   "max_size", "group_size", "paste", "grow", "feather", "temporal_blend"];
 const defaults = {min_frames: 5, grow: .15, feather: 0, image_feather: .05};
 const makeWidget = name => ({name, value: defaults[name]});
+const current = keys => keys.filter(key => key !== "denoise");
 for (const setting of [false, true, undefined]) {
   const node = new MockRedraw();
-  node.widgets = [...noFrames, "image_feather"].map(makeWidget);
+  node.widgets = [...current(noFrames), "image_feather"].map(makeWidget);
   const data = node.configure({
     outputs,
     inputs: [{ name: "images", link: 2 }, { name: "subject_align", link: 5 }],
     widgets_values: setting === undefined ? values : [...values, setting],
     widgets_values_named: { temporal_blend: 8, ...(setting === undefined ? {} : { subject_align: setting }) },
   });
-  assert.deepEqual([...data.widgets_values], [...values, .05]);
+  assert.deepEqual([...data.widgets_values], [...values.toSpliced(3, 1), .05]);
+  assert.equal(node.properties.arbor_legacy_denoise, .5);
   assert.deepEqual({ ...data.widgets_values_named }, { temporal_blend: 8 });
   assert.deepEqual(data.inputs.map((x) => x.name), ["images"]);
   assert.deepEqual(node.removed, [5]);
@@ -53,7 +61,7 @@ for (const order of [noFrames, oldFrames, newFrames]) {
     for (const withNames of [true, false]) {
       for (const withSeedControl of [true, false]) {
         const node = new MockRedraw();
-        const widgetOrder = withSeedControl ? newFrames : newFrames.filter(k => k !== "control_after_generate");
+        const widgetOrder = current(newFrames).filter(k => withSeedControl || k !== "control_after_generate");
         node.widgets = [...widgetOrder, "image_feather"].map(makeWidget);
         const keys = order.filter(k => withSeedControl || k !== "control_after_generate");
         const input = {
@@ -64,6 +72,8 @@ for (const order of [noFrames, oldFrames, newFrames]) {
         };
         if (withNames) input.widgets_values_named = Object.fromEntries(keys.map(k => [k, configured[k]]));
         const data = node.configure(input);
+        assert.equal(node.properties.arbor_legacy_denoise, .5);
+        assert.ok(!data.inputs.some(i => i.name === "denoise"));
         assert.deepEqual([...data.widgets_values],
           [...widgetOrder.map(k => k === "min_frames" && order === noFrames ? 5 : configured[k]), .05]);
       }
@@ -71,21 +81,21 @@ for (const order of [noFrames, oldFrames, newFrames]) {
   }
 }
 const sparse = new MockRedraw();
-sparse.widgets = newFrames.map(name => ({name}));
+sparse.widgets = current(newFrames).map(makeWidget);
 const linkedInConversionOrder = sparse.configure({
   outputs, inputs: [{name: "group_size", link: 7}, {name: "min_frames", link: 10}],
   widgets_values: oldFrames.map(k => configured[k]),
 });
-assert.deepEqual([...linkedInConversionOrder.widgets_values], newFrames.map(k => configured[k]));
+assert.deepEqual([...linkedInConversionOrder.widgets_values], current(newFrames).map(k => configured[k]));
 for (const original of [oldFrames, newFrames, [...noFrames, "min_frames"]]) {
   const node = new MockRedraw();
   node.comfyClass = "Arbor_H3RegionRedraw";
   node.properties = {};
-  node.inputs = original.map(name => ({name}));
-  node.widgets = original.map(name => ({name}));
+  node.inputs = current(original).map(name => ({name}));
+  node.widgets = current(original).map(makeWidget);
   extension.nodeCreated(node);
-  assert.deepEqual(node.widgets.map(w => w.name), newFrames);
-  assert.deepEqual(node.inputs.map(i => i.name), newFrames);
+  assert.deepEqual(node.widgets.map(w => w.name), current(newFrames));
+  assert.deepEqual(node.inputs.map(i => i.name), current(newFrames));
   assert.equal(node.properties.arbor_min_frames_after_group_size, true);
 }
 console.log("Frame thresholds, crop controls and their input order survive all three workflow layouts.");
@@ -93,7 +103,7 @@ console.log("Frame thresholds, crop controls and their input order survive all t
 for (const original of [noFrames, oldFrames, newFrames]) {
   for (const width of [0, .13, .5]) {
     const node = new MockRedraw();
-    const widgetKeys = [...newFrames, "image_feather"];
+    const widgetKeys = [...current(newFrames), "image_feather"];
     node.widgets = widgetKeys.map(makeWidget);
     const keys = [...original, "image_feather"];
     const settings = { ...configured, image_feather: width };
@@ -103,7 +113,7 @@ for (const original of [noFrames, oldFrames, newFrames]) {
       properties: original === newFrames ? {arbor_min_frames_after_group_size: true} : {} });
     const expected = widgetKeys.map(k => k === "min_frames" && original === noFrames ? 5 : settings[k]);
     assert.deepEqual([...data.widgets_values], expected);
-    assert.deepEqual(data.inputs, inputs);
+    assert.deepEqual(data.inputs, inputs.filter(i => i.name !== "denoise"));
     assert.deepEqual(node.removed, []);
     const compact = node.configure({widgets_values: keys.map(k => settings[k]),
       properties: original === newFrames ? {arbor_min_frames_after_group_size: true} : {} });
@@ -122,21 +132,22 @@ for (const container of ["widgets_values", "widgets_values_named"]) {
   }
 }
 const denoiseFirst = new MockRedraw();
-denoiseFirst.widgets = [...newFrames, "image_feather"].map(makeWidget);
+denoiseFirst.widgets = [...current(newFrames), "image_feather"].map(makeWidget);
 const legacy = denoiseFirst.configure({
   outputs: ["images", "compare", "report"].map(name => ({name})),
   widgets_values: [.30, "p", 11, "fixed", 768, 2.5, 480, 0, "mask", .12, .03, true, 8],
 });
-assert.deepEqual([...legacy.widgets_values], ["p", 11, "fixed", .30, 768, 2.5, 480, 0, 5, "mask", .12, .03, 8, .05]);
+assert.deepEqual([...legacy.widgets_values], ["p", 11, "fixed", 768, 2.5, 480, 0, 5, "mask", .12, .03, 8, .05]);
+assert.equal(denoiseFirst.properties.arbor_legacy_denoise, .30);
 console.log("Linked and independent image feather settings survive positional and named saves.");
 
 const ref = new MockRedraw();
-ref.widgets = [...newFrames, "image_feather"].map(makeWidget);
+ref.widgets = [...current(newFrames), "image_feather"].map(makeWidget);
 const previous = newFrames.map(k => configured[k]).concat(.01);
 for (const mode of ["original", "2 MP", "max"]) {
   const data = ref.configure({outputs, properties: {arbor_min_frames_after_group_size: true},
     widgets_values: [...previous, mode], widgets_values_named: {reference_size: mode}});
-  assert.deepEqual([...data.widgets_values], previous);
+  assert.deepEqual([...data.widgets_values], previous.toSpliced(3, 1));
   assert.deepEqual({...data.widgets_values_named}, {});
 }
 
@@ -152,3 +163,51 @@ for (const input of [{widgets_values: []}, {widgets_values_named: {}}, {widgets_
   assert.deepEqual([...restored.widgets_values], [.15, 0, .05]);
 }
 assert.deepEqual([...fresh.configure({widgets_values_named: {grow: 0, feather: 0, image_feather: 0}}).widgets_values], [0, 0, 0]);
+
+// Old fractions travel in the API prompt, but never occupy a visible control
+// or shift the crop settings on the next save, reload or copy.
+const controls = [...current(newFrames), "image_feather"];
+const modern = previous.toSpliced(3, 1);
+const makeNode = () => {
+  const node = new MockRedraw();
+  node.widgets = controls.map(makeWidget);
+  return node;
+};
+const properties = {arbor_min_frames_after_group_size: true};
+for (const value of [0, .35, 1]) {
+  for (const withNames of [true, false]) {
+    let input = {outputs, properties, widgets_values: previous.with(3, value)};
+    if (withNames) input.widgets_values_named = {...configured, denoise: value, image_feather: .01};
+    for (let load = 0; load < 2; load++) {
+      const node = makeNode();
+      const restored = node.configure(input);
+      assert.deepEqual([...restored.widgets_values], modern);
+      assert.equal(restored.widgets_values_named?.denoise, undefined);
+      const hidden = node.widgets.filter(w => w.name === "denoise");
+      assert.equal(hidden.length, value === 1 ? 0 : 1);
+      if (hidden.length) {
+        assert.equal(hidden[0].value, value);
+        assert.equal(hidden[0].hidden, true);
+        assert.equal(hidden[0].serialize, false);
+        assert.equal(hidden[0].options.serialize, true);
+      }
+      input = {...restored, properties: {...node.properties}};
+    }
+  }
+}
+const linked = makeNode();
+const migrated = linked.configure({
+  outputs, properties, widgets_values: previous.with(3, null),
+  inputs: [{name: "denoise", type: "FLOAT", link: 5, widget: {name: "denoise"}}],
+});
+assert.deepEqual([...migrated.widgets_values], modern);
+assert.equal(migrated.inputs[0].link, 5);
+assert.equal(migrated.inputs[0].widget, undefined);
+assert.deepEqual(linked.removed, []);
+const reused = makeNode();
+reused.configure({widgets_values: {denoise: 0}});
+assert.equal(reused.properties.arbor_legacy_denoise, 0);
+assert.deepEqual([...reused.configure({properties, widgets_values: modern}).widgets_values], modern);
+assert.equal(reused.properties.arbor_legacy_denoise, undefined);
+assert.deepEqual(reused.widgets.map(w => w.name), controls);
+console.log("New workflows use full sigmas and legacy strengths and links survive reload.");

@@ -1727,19 +1727,15 @@
       },
       "sigmas": {
         "name": "sigmas",
-        "tooltip": "Connect an upstream schedule. The hand repair used the full six-step Pika schedule in Manual Sigmas: `1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0`."
+        "tooltip": "New nodes use every supplied step. Set the starting sigma and number of steps upstream. For two steps, try `0.7, 0.494118, 0` in Manual Sigmas."
       },
       "prompt": {
         "name": "prompt",
-        "tooltip": "Describe the masked detail in H3's prompt format. The default follows the source appearance, motion and style for faces, hands and other subjects. With a subject reference, `<Picture 1>` is that subject's picture. At denoise 1, include `<Video 1>` to use the same subject's source crop as a motion reference."
+        "tooltip": "Describe the masked detail in H3's prompt format. The default follows the source appearance, motion and style for faces, hands and other subjects. With a subject reference, `<Picture 1>` is that subject's picture. Include `<Video 1>` to use the same subject's source crop as a motion reference."
       },
       "seed": {
         "name": "seed",
         "tooltip": "Noise seed, fixed at 0 by default. Each crop adds an offset based on its processing order. When several crops share a sampling pass, it uses the first crop's seed."
-      },
-      "denoise": {
-        "name": "denoise",
-        "tooltip": "For face or hand repair, the default 0.50 uses the last three steps of a six-step Pika schedule (`0.8, 0.571429, 0.333333, 0`). For person or object replacement, set 1.0 to use the full connected schedule. A reference image uses the strength you set. Set 0 to skip the redraw."
       },
       "refine_size": {
         "name": "refine_size",
@@ -1751,7 +1747,7 @@
       },
       "max_size": {
         "name": "max_size",
-        "tooltip": "Long-edge limit for the bounding box of an ordinary or subject mask, in source pixels (16–2048, default 480). A track qualifies when its 10th percentile is at or below the limit. Eligible frames use the selected denoise strength, including for subjects with a reference picture."
+        "tooltip": "Long-edge limit for the bounding box of an ordinary or subject mask, in source pixels (16–2048, default 480). A track qualifies when its 10th percentile is at or below the limit. The same size filter applies to subjects with a reference picture."
       },
       "group_size": {
         "name": "group_size",
@@ -1771,7 +1767,7 @@
       },
       "feather": {
         "name": "sampling feather",
-        "tooltip": "Width of the denoise transition around the sampling mask, as a fraction of region size. New nodes default to 0 for hard sampling. A higher value softens the transition in the decoded crop."
+        "tooltip": "Width of the transition around the sampling mask, as a fraction of region size. New nodes default to 0 for hard sampling. A higher value softens the transition in the decoded crop."
       },
       "temporal_blend": {
         "name": "temporal_blend",

@@ -2620,7 +2620,7 @@ def sized(mask: torch.Tensor, hw) -> torch.Tensor:
 
 
 def denoised(sigmas: torch.Tensor, denoise: float) -> torch.Tensor:
-    """The last steps of sigmas, as Split Sigmas Denoise's low_sigmas: denoise 0.5 of 0.7, 0.49, 0 keeps 0.49, 0."""
+    """Reproduce the schedule suffix requested by an older Region Redraw workflow."""
     steps = round(max(len(sigmas) - 1, 0) * denoise)
     return sigmas[-(steps + 1):]
 
@@ -2848,17 +2848,13 @@ class H3RegionRedraw(IO.ComfyNode):
              IO.Vae.Input("audio_vae", optional=True,
                           tooltip="MiniMax H3 audio VAE. Required for AUDIO, unused for a latent."),
              IO.Sampler.Input("sampler", tooltip="Connect KSamplerSelect set to lcm for the tested repair settings."),
-             IO.Sigmas.Input("sigmas", tooltip="Connect the full Pika six-step schedule to use its last three steps "
-                                               "at the default denoise of 0.5."),
+             IO.Sigmas.Input("sigmas", tooltip="Use the entire connected schedule. Set the starting sigma and steps upstream."),
              IO.String.Input("prompt", multiline=True, default=DEFAULT_PROMPT,
                              tooltip="Describe the masked detail in H3's prompt format. The default follows the source appearance and motion. "
-                                     "A subject's picture is <Picture 1>. At denoise 1, include <Video 1> to use "
+                                     "A subject's picture is <Picture 1>. Include <Video 1> to use "
                                      "that subject's source crop as a motion reference."),
              IO.Int.Input("seed", default=0, min=0, max=0xffffffffffffffff,
                           control_after_generate=IO.ControlAfterGenerate.fixed),
-             IO.Float.Input("denoise", default=0.5, min=0.0, max=1.0, step=0.01,
-                            tooltip="Fraction of the connected schedule to run, counting from the end. "
-                                    "0.5 takes three of six steps, 1 takes all steps, and 0 skips the redraw."),
              IO.Int.Input("refine_size", default=REFINE_SIZE, min=384, max=1536, step=32,
                           tooltip="Short edge in pixels for one region, rounded to the nearest multiple of 32. A crop shared by several "
                                   "regions can use a larger canvas to preserve detail."),
@@ -2911,20 +2907,27 @@ class H3RegionRedraw(IO.ComfyNode):
 
     @classmethod
     def execute(cls, *args, **inputs) -> IO.NodeOutput:
+        # Older Python callers passed a numeric strength between sigmas and the prompt.
+        if len(args) > 6 and not isinstance(args[6], str):
+            inputs["denoise"] = args[6]
+            args = args[:6] + args[7:]
         output, _ = cls._process(False, *args, **inputs)
         return output
 
     @staticmethod
-    def _process(defer_paste, /, model, vae, clip, images, sampler, sigmas, denoise, prompt, seed, refine_size, context, max_size,
+    def _process(defer_paste, /, model, vae, clip, images, sampler, sigmas, prompt, seed, refine_size, context, max_size,
                  group_size, paste, grow, feather, compare=None, masks=None, subject_masks=None,
                  subject_references=None, temporal_blend=TEMPORAL_BLEND, *, min_frames=MIN_FRAMES, image_feather=IMAGE_FEATHER,
                  audio=None, audio_vae=None, _sam3_track=None, _sam3_indices="",
                  **legacy_inputs) -> tuple[IO.NodeOutput, PastePlan | None]:
-        # ComfyUI forwards linked inputs from older API prompts even after removal from the schema.
         from comfy.model_management import throw_exception_if_processing_interrupted
         from comfy.utils import ProgressBar
         from comfy_execution.graph_utils import ExecutionBlocker
 
+        # accept_all_inputs forwards saved constants and links from legacy API prompts.
+        legacy_denoise = float(legacy_inputs.get("denoise", 1.0))
+        if not 0.0 <= legacy_denoise <= 1.0:
+            raise ValueError("Region Redraw: legacy denoise must be between 0 and 1.")
         if not 0.0 <= image_feather <= 0.5:
             raise ValueError("Region Redraw: paste feather must be between 0 and 0.5.")
 
@@ -2948,9 +2951,14 @@ class H3RegionRedraw(IO.ComfyNode):
         for i in sorted(set(refs) - set(subjects)):
             text += f"\nsubject reference {i} has no subject mask, so it was not used"
         log.info("H3 Region Redraw: shots start at %s\n%s", shots, text)
-        sigmas = None if sigmas is None else denoised(sigmas, denoise)
-        if sigmas is not None and len(sigmas) < 2:
+        if sigmas is not None and legacy_denoise < 1:
+            total = max(0, len(sigmas) - 1)
+            sigmas = denoised(sigmas, legacy_denoise)
+            text += f"\nlegacy denoise {legacy_denoise:g}: using the last {max(0, len(sigmas) - 1)} of {total} steps"
+        if legacy_denoise == 0:
             text += "\ndenoise 0 leaves everything as it was"
+        elif sigmas is not None and len(sigmas) < 2:
+            text += "\nno sampling steps in the sigma schedule"
         if not chosen or sigmas is None or len(sigmas) < 2:
             return IO.NodeOutput(images, no_originals, no_clips, text), None
 
@@ -2997,7 +3005,7 @@ class H3RegionRedraw(IO.ComfyNode):
         # The stock encoder returns posterior means. Identical pictures therefore share one condition
         # across canvases. Keep custom (potentially stochastic) VAEs' original encoding schedule.
         reference_canvas = (32, 32) if refs and _stock_reference_encoder(clip, vae) else None
-        motion_subjects = {c.subject for c in crops if c.subject in refs} if denoise == 1.0 and "<Video 1>" in prompt else set()
+        motion_subjects = {c.subject for c in crops if c.subject in refs} if legacy_denoise == 1.0 and "<Video 1>" in prompt else set()
         for c in crops:
             if not c.subject or c.subject not in refs:
                 continue

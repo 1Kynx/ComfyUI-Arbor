@@ -90,6 +90,56 @@ def image_reader(received):
     return ReadClip
 
 
+def test_full_schedule_and_legacy_strengths():
+    schedule = torch.tensor([.7, .45, .2, .1, 0.])
+    recorded = []
+
+    class ScheduledSource(Source):
+        RETURN_TYPES = Source.RETURN_TYPES + ("FLOAT",)
+
+        def load(self):
+            return (*super().load()[:-1], schedule, .5)
+
+    def redraw(model, vae, clips, sampler, sigmas, progress, *, stream):
+        recorded.append(sigmas)
+        return [clip.pixels for clip in clips]
+
+    for node in (region.H3RegionRedraw, region.H3RegionRun):
+        assert "denoise" not in {i.id for i in node.define_schema().inputs}
+    settings = dict(prompt="detail", seed=0, refine_size=384, context=2., max_size=480,
+                    group_size=0, paste="mask", grow=0., feather=0., temporal_blend=0)
+    for i, key in enumerate(("images", "masks", "model", "clip", "vae", "sampler", "sigmas")):
+        settings[key] = ["source", i]
+    types = {cls.define_schema().node_id: cls for cls in (region.H3RegionRedraw, *region.EXECUTION_NODES)}
+    types.update(ScheduledSource=ScheduledSource, ReadSchedule=image_reader(defaultdict(list)))
+    server = SimpleNamespace(client_id=None, last_node_id=None, send_sync=lambda *args: None)
+    runner = execution.PromptExecutor(server, cache_type=execution.CacheType.RAM_PRESSURE,
+                                      cache_args={"ram": 0, "ram_inactive": 0})
+    with patch.dict(nodes.NODE_CLASS_MAPPINGS, types), patch.object(region, "redraw_batch", redraw):
+        for case, strength in enumerate((None, .5, ["source", 7], 1., 0.)):
+            recorded.clear()
+            inputs = dict(settings)
+            if strength is not None:
+                inputs["denoise"] = strength
+            graph = {
+                "source": {"class_type": "ScheduledSource", "inputs": {}},
+                "region": {"class_type": "Arbor_H3RegionRedraw", "inputs": inputs},
+                "read": {"class_type": "ReadSchedule", "inputs": {"images": ["region", 0], "name": "output"}},
+            }
+            prompt_id = f"schedule-{case}"
+            prompt = with_region_outputs({"prompt": graph})["prompt"]
+            valid, error, outputs, errors = asyncio.run(execution.validate_prompt(prompt_id, prompt, None))
+            assert valid and not errors, (error, errors)
+            result = runner.execute(prompt, prompt_id, execute_outputs=outputs)
+            assert result.success, result.status_messages
+            if strength == 0:
+                assert not recorded
+            elif strength in (None, 1.):
+                assert len(recorded) == 1 and recorded[0] is schedule
+            else:
+                assert len(recorded) == 1 and torch.equal(recorded[0], schedule[2:])
+
+
 def test_paste_feather_reuses_sampled_clips():
     sampled, encoded, received = [], [], defaultdict(list)
 
@@ -394,6 +444,7 @@ def test_empty_or_legacy_clip_outputs_do_not_block_the_video():
 
 if __name__ == "__main__":
     torch.set_num_threads(2)
+    test_full_schedule_and_legacy_strengths()
     test_paste_feather_reuses_sampled_clips()
     test_rewire_cached_redraw()
     test_empty_or_legacy_clip_outputs_do_not_block_the_video()
