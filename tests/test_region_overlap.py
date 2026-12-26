@@ -567,17 +567,20 @@ def test_node_window_schedule_without_a_size_crossing():
         mask[:, 4:18, 4:18] = 1
         for inputs, transition in (({"masks": mask}, 0),
                                    ({"subject_masks": {"subject_mask_1": mask},
-                                     "subject_references": {"subject_reference_1": source[:1]}}, 8)):
+                                     "subject_references": {"subject_reference_1": source[:1],
+                                                            "subject_reference_2": source[:1]}}, 8)):
             lengths = []
             def redraw(model, vae, clips, sampler, sigmas, progress, *, stream):
                 lengths.extend(len(item.pixels) for item in clips)
                 assert all(not item.temporal for item in clips)
                 return [item.pixels for item in clips]
             with patch.object(region, "redraw_batch", redraw), patch.object(region, "reference_cond", return_value=["ref"]), \
+                 patch.object(region, "_prepare_reference", wraps=region._prepare_reference) as prepare, \
                  patch.object(region.log, "info") as log:
                 result = region.H3RegionRedraw.execute(None, vae, clip, source, None, torch.tensor([1., 0.]),
                                                        1., "p", 0, 32, 2., 128, 0, "mask", 0., 0.,
                                                        temporal_blend=transition, **inputs).result
+            assert prepare.call_count == int("subject_references" in inputs)
             assert lengths == expected
             finished, (original,), (refined,), _ = result
             assert len(finished) == len(original) == len(refined) == n

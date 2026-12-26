@@ -2660,6 +2660,22 @@ def _source_motion(images, job, before, count):
     return video
 
 
+def _prepare_reference(image: torch.Tensor, refine_size: int) -> torch.Tensor:
+    """Enlarge small pictures once. H3's max mode only scales down and aligns to 32 pixels."""
+    h, w = image.shape[1:3]
+    short = max(32, (refine_size + 16) // 32 * 32)
+    # Keep narrow labels within the largest redraw canvas without stretching them.
+    scale = min(short / min(w, h), MAX_RATIO * short / max(w, h))
+    if scale <= 1:
+        return image
+    width, height = (max(32, round(side * scale / 32) * 32) for side in (w, h))
+    if width < w or height < h:
+        return image
+    from comfy.utils import common_upscale
+    # H3 uses only the first frame of a picture input.
+    return common_upscale(image[:1, ..., :3].movedim(-1, 1), width, height, "lanczos", "disabled").movedim(1, -1)
+
+
 def reference_cond(clip, vae, prompt: str, image: torch.Tensor, shape: tuple[int, int], video=None):
     """In max mode the reference sizes come from the sources. The canvas sizes only the unused latent output."""
     from comfy_extras.nodes_minimax_h3 import MiniMaxH3ReferenceToVideo
@@ -2823,8 +2839,8 @@ class H3RegionRedraw(IO.ComfyNode):
                  input=IO.Mask.Input("subject_mask", tooltip="One subject, redrawn alone, from the reference of the same number"),
                  names=[f"subject_mask_{i}" for i in range(1, 10)], min=0)),
              IO.Autogrow.Input("subject_references", optional=True, template=IO.Autogrow.TemplateNames(
-                 input=IO.Image.Input("subject_reference", tooltip="H3 encodes this picture at its max reference size "
-                                                                   "for the matching subject. Use <Picture 1> in the prompt."),
+                 input=IO.Image.Input("subject_reference", tooltip="Small references are enlarged with Lanczos to match refine size. "
+                                                                   "Use <Picture 1> in the prompt."),
                  names=[f"subject_reference_{i}" for i in range(1, 10)], min=0)),
              IO.MultiType.Input("audio", types=[IO.Audio, IO.Latent], optional=True,
                                 tooltip="Source soundtrack or H3 audio/AV latent, starting at frame 0. "
@@ -2967,6 +2983,13 @@ class H3RegionRedraw(IO.ComfyNode):
                     crop.source_mask = masks
 
         planned = time.perf_counter()
+        # Share the prepared image across all crops and motion windows for this subject.
+        for subject in sorted({c.subject for c in crops if c.subject and c.subject in refs}):
+            image = refs[subject]
+            refs[subject] = _prepare_reference(image, refine_size)
+            if refs[subject] is not image:
+                rh, rw = refs[subject].shape[1:3]
+                text += f"\nsubject {subject} reference: {image.shape[2]} x {image.shape[1]} -> {rw} x {rh} (Lanczos)"
         positive = None
         if any(not c.subject or c.subject not in refs for c in crops):
             positive = clip.encode_from_tokens_scheduled(clip.tokenize(prompt))

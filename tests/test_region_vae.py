@@ -18,6 +18,22 @@ from arbor import region_vae as codec
 from comfy.ldm.minimax.vae import MiniMaxH3VideoVAE
 
 
+class ReferenceSize(unittest.TestCase):
+    def test_automatic_reference_size(self):
+        from arbor import nodes_region as region
+        from comfy.utils import common_upscale
+        for node in (region.H3RegionRedraw, region.H3RegionRun):
+            self.assertNotIn("reference_size", [w.id for w in node.define_schema().inputs])
+        image = torch.rand(2, 649, 362, 4)
+        actual = region._prepare_reference(image, 1024)
+        expected = common_upscale(image[:1, ..., :3].movedim(-1, 1), 1024, 1824, "lanczos", "disabled")
+        self.assertTrue(torch.equal(actual, expected.movedim(1, -1)))
+        self.assertIs(region._prepare_reference(actual, 1024), actual)
+        self.assertIs(region._prepare_reference(actual, 480), actual)
+        self.assertEqual(region._prepare_reference(image.transpose(1, 2), 480).shape, (1, 480, 864, 3))
+        self.assertEqual(region._prepare_reference(torch.rand(1, 32, 512, 3), 1024).shape, (1, 128, 2048, 3))
+
+
 class RegionVAE(unittest.TestCase):
     def setUp(self):
         coder = MiniMaxH3VideoVAE.__new__(MiniMaxH3VideoVAE)
