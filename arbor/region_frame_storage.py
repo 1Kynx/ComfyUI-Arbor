@@ -5,6 +5,7 @@ import math
 import mmap
 import os
 import shutil
+import stat
 import tempfile
 
 import torch
@@ -13,6 +14,7 @@ import torch
 log = logging.getLogger("Arbor")
 _GIB = 1024 ** 3
 _WRITE_BYTES = 32 * 1024 ** 2
+_MAP_MIN_BYTES = 128 * 1024 ** 2
 
 
 def _windows_available_commit():
@@ -80,6 +82,50 @@ def _write_views(block):
             yield from _write_views(plane)
 
 
+def _reserve_windows_mapping(file, size):
+    """Reserve disk space before touching a large local temporary mapping.
+
+    The file is private and delete-on-close. Leave this view untouched while
+    filling the file via short-lived windows. Never rely on extending a sparse
+    file to reserve storage.
+    """
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    if os.fstat(file.fileno()).st_file_attributes & (stat.FILE_ATTRIBUTE_SPARSE_FILE | stat.FILE_ATTRIBUTE_COMPRESSED):
+        return None
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    drive_type = kernel.GetDriveTypeW
+    drive_type.argtypes = [wintypes.LPCWSTR]
+    drive_type.restype = wintypes.UINT
+    if drive_type(os.path.splitdrive(os.path.abspath(file.name))[0] + os.sep) != 3:  # DRIVE_FIXED
+        return None
+    allocate = kernel.SetFileInformationByHandle
+    allocate.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    allocate.restype = wintypes.BOOL
+    allocation = ctypes.c_int64(size)
+    handle = msvcrt.get_osfhandle(file.fileno())
+    if not allocate(handle, 5, ctypes.byref(allocation), ctypes.sizeof(allocation)):  # FileAllocationInfo
+        return None
+    return mmap.mmap(file.fileno(), size, access=mmap.ACCESS_WRITE)
+
+
+def _write_mapped(file, offset, data):
+    """Keep only the current write window in the process working set."""
+    if not data.numel():
+        return offset
+    for part in data.split(max(1, _WRITE_BYTES // data.element_size())):
+        # Windows view offsets must be allocation-granularity aligned. A frame
+        # boundary need not be, so skip the prefix in the destination view.
+        prefix = offset % mmap.ALLOCATIONGRANULARITY
+        with mmap.mmap(file.fileno(), prefix + part.nbytes, access=mmap.ACCESS_WRITE,
+                       offset=offset - prefix) as window:
+            torch.frombuffer(window, dtype=part.dtype, offset=prefix).copy_(part)
+        offset += part.nbytes
+    return offset
+
+
 def mapped_frame_chunks(shape, dtype, make_chunks, directory, *, reserve_bytes=0, check_interrupt=None):
     """Write batches of CPU images to a shared mapping, or return None on a storage failure.
 
@@ -94,9 +140,16 @@ def mapped_frame_chunks(shape, dtype, make_chunks, directory, *, reserve_bytes=0
         if shutil.disk_usage(directory).free < size + max(0, reserve_bytes) + _GIB:
             return None
         with tempfile.TemporaryFile(dir=directory, prefix="arbor-region-", buffering=0) as file:
-            # Write real data before mapping. Extending a sparse file and then filling it
-            # through the tensor can kill the process with SIGBUS if the volume fills.
-            frames = 0
+            mapping = None
+            if os.name == "nt" and size >= _MAP_MIN_BYTES:
+                try:
+                    mapping = _reserve_windows_mapping(file, size)
+                except OSError:
+                    # The normal writer can still work on unsupported filesystems.
+                    file.seek(0)
+            # Without a guaranteed reservation, write real data before mapping.
+            # Filling a sparse mapping can cause SIGBUS if the volume fills.
+            frames = offset = 0
             chunks = iter(make_chunks())
             try:
                 for block in chunks:
@@ -109,6 +162,10 @@ def mapped_frame_chunks(shape, dtype, make_chunks, directory, *, reserve_bytes=0
                         raise ValueError("too many frames for temporary image storage")
                     for part in _write_views(block.detach()):
                         data = part.resolve_conj().resolve_neg().contiguous().view(-1)
+                        if mapping is not None:
+                            offset = _write_mapped(file, offset, data)
+                            del data, part
+                            continue
                         raw = memoryview(data.view(torch.uint8).numpy()).cast("B")
                         while raw:
                             written = file.write(raw[:_WRITE_BYTES])
@@ -123,8 +180,9 @@ def mapped_frame_chunks(shape, dtype, make_chunks, directory, *, reserve_bytes=0
                     close()
             if frames != shape[0]:
                 raise ValueError("too few frames for temporary image storage")
-            os.fsync(file.fileno())
-            mapping = mmap.mmap(file.fileno(), size, access=mmap.ACCESS_WRITE)
+            if mapping is None:
+                os.fsync(file.fileno())
+                mapping = mmap.mmap(file.fileno(), size, access=mmap.ACCESS_WRITE)
             return torch.frombuffer(mapping, dtype=dtype, count=count).reshape(shape)
     except (OSError, OverflowError, MemoryError, RuntimeError) as exc:
         if isinstance(exc, RuntimeError) and not (
@@ -135,6 +193,10 @@ def mapped_frame_chunks(shape, dtype, make_chunks, directory, *, reserve_bytes=0
             raise
         log.warning("H3 Region Redraw: temporary image storage unavailable in %s (%s)", directory, exc)
         return None
+    finally:
+        # A retained cancellation traceback must not keep a partially built file
+        # alive. Successful tensors own the mapping, including through slices.
+        mapping = None
 
 
 def mapped_frame_copy(images, directory, *, reserve_bytes=0, check_interrupt=None):

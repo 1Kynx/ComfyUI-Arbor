@@ -152,6 +152,39 @@ def _fill_canvas(out, images, check_interrupt):
     return out
 
 
+def _paste_canvas(images, spill, crops):
+    """Choose storage again after decode, independently of where the clips live."""
+    if spill is None:
+        return output_frames(images)
+
+    from comfy import memory_management, model_management as mm
+    from .region_spill import GIB
+
+    # The source and cached crops already exist. Budget only the new output,
+    # one aligned FP32 window and headroom for Comfy and the blending kernels.
+    largest = max((min(len(c.frames), MAX_FRAMES) * math.prod(c.shape) for c in crops), default=0)
+    reserve = largest * images.shape[-1] * torch.float32.itemsize + max(
+        2 * GIB, getattr(memory_management, "RAM_CACHE_HEADROOM", 0))
+    spill.reserved = 0
+    if images.nbytes >= GIB and mm.get_free_memory(images.device) >= images.nbytes + reserve:
+        try:
+            if sys.platform == "win32":
+                from .region_frame_storage import windows_anonymous_frames
+                out = windows_anonymous_frames(images.shape, images.dtype, reserve_bytes=reserve)
+            else:
+                out = torch.empty(images.shape, dtype=images.dtype, device="cpu")
+        except (MemoryError, RuntimeError) as exc:
+            if isinstance(exc, RuntimeError) and not (mm.is_oom(exc) or "DefaultCPUAllocator" in str(exc)):
+                raise
+            log.info("H3 Region Redraw: using temporary storage after canvas allocation failed: %s", exc)
+        else:
+            log.info("H3 Region Redraw: %.2f GiB compositing canvas in memory, %.2f GiB headroom",
+                     images.nbytes / GIB, reserve / GIB)
+            return _fill_canvas(out, images, mm.throw_exception_if_processing_interrupted)
+    mapped = spill.copy(images, canvas=True)
+    return output_frames(images) if mapped is None else mapped
+
+
 def stretches(keys: list, most: int):
     """(start, stop) of each stretch of equal neighbours in keys, none longer than most. A crop holds still for most of
     its frames, and frames it lies in one place for are cut, masked and pasted in one go."""
@@ -2457,10 +2490,9 @@ class PastePlan:
         start = time.perf_counter()
         clip_bytes = sum(t.nbytes for clips in (self.originals, self.decoded, self.tails) for t in clips.values())
         spill = RegionSpill.for_images(images, clip_bytes)
-        out = spill.copy(images, canvas=True) if spill is not None else None
-        if out is None:
-            out = output_frames(images)
         clock = Stopwatch()
+        with clock("canvas"):
+            out = _paste_canvas(images, spill, self.crops)
         for saved in self.crops:
             throw_exception_if_processing_interrupted()
             crop = replace(saved)
@@ -2487,7 +2519,8 @@ class PastePlan:
                         pixels = joined.finish(spill, check_interrupt=throw_exception_if_processing_interrupted)
                 _, previous = put_back(out, job, pixels, clock, previous, hold, False, spill=spill)
                 del pixels, job
-        log.info("H3 Region Redraw: composited %d crops in %.2f s", len(self.crops), time.perf_counter() - start)
+        log.info("H3 Region Redraw: composited %d crops in %.2f s (canvas %.2f, align %.2f, paste %.2f)",
+                 len(self.crops), time.perf_counter() - start, clock["canvas"], clock.get("aligned", 0.), clock.get("pasted", 0.))
         return out
 
 
@@ -2515,8 +2548,7 @@ def refine(images: torch.Tensor, crops: list[Crop], redraw, paste: str = "mask",
         nonlocal output, tail
         if copy_output and output is images:
             with clock("canvas"):
-                mapped = spill.copy(images, canvas=True) if spill is not None else None
-                output = output_frames(images) if mapped is None else mapped
+                output = _paste_canvas(images, spill, crops)
         preview, tail = put_back(output, job, new, clock, tail, hold, compare, spill=spill)
         if compare:
             compares[job.crop.number].append(preview)
